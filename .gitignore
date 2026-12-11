@@ -57,6 +57,7 @@ lib/firebase_options.dart
 # Local env / secrets
 .env
 .env.*
+!.env.example
 *.secret
 secrets/
 
