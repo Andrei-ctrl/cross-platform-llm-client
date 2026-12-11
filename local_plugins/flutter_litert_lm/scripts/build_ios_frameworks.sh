@@ -12,15 +12,29 @@
 #
 # First-time build takes 30-60 min. Subsequent runs are cached by Bazel.
 #
-# Usage: scripts/build_ios_frameworks.sh [workdir]
+# Usage: scripts/build_ios_frameworks.sh [workdir] [target]
 #   workdir defaults to /tmp/LiteRTLMMinimal
+#   target is all (default), ios_arm64, ios_sim_arm64, or macos_arm64.
+#   An iPhone IPA only needs ios_arm64.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORKDIR="${1:-/tmp/LiteRTLMMinimal}"
+TARGET="${2:-all}"
+case "$TARGET" in
+  all|macos_arm64|ios_arm64|ios_sim_arm64) ;;
+  *)
+    echo "Usage: $0 [workdir] [all|macos_arm64|ios_arm64|ios_sim_arm64]" >&2
+    exit 1
+    ;;
+esac
 MINIMAL_REPO="https://github.com/scriptease/LiteRTLMMinimal.git"
+
+want_slice() {
+  [ "$TARGET" = "all" ] || [ "$TARGET" = "$1" ]
+}
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
@@ -40,16 +54,10 @@ if [ ! -d "$WORKDIR/LiteRT-LM/c" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Build libc_engine.a for all 3 slices via Bazel
+# 2. Build libc_engine.a for the requested slices via Bazel
 # ---------------------------------------------------------------------------
-if [ ! -f "$WORKDIR/build/lib/ios_arm64/libc_engine.a" ] || \
-   [ ! -f "$WORKDIR/build/lib/ios_sim_arm64/libc_engine.a" ] || \
-   [ ! -f "$WORKDIR/build/lib/macos_arm64/libc_engine.a" ]; then
-  echo "==> Building libc_engine.a for all platforms (can take 30-60 minutes) ..."
-  (cd "$WORKDIR" && bash scripts/build-litert-macos.sh all)
-else
-  echo "==> libc_engine.a already built for all slices — skipping bazel build."
-fi
+echo "==> Building libc_engine.a for $TARGET (can take 30-60 minutes) ..."
+(cd "$WORKDIR" && bash scripts/build-litert-macos.sh "$TARGET")
 
 # ---------------------------------------------------------------------------
 # 3. Wrap libc_engine.a into LiteRTLM.framework bundles (static frameworks)
@@ -118,9 +126,19 @@ MODULEMAP
 PLIST
 }
 
-wrap_static_framework macos_arm64 MacOSX 11.0
-wrap_static_framework ios_arm64 iPhoneOS 13.0
-wrap_static_framework ios_sim_arm64 iPhoneSimulator 13.0
+xcf_args=()
+if want_slice ios_arm64; then
+  wrap_static_framework ios_arm64 iPhoneOS 13.0
+  xcf_args+=(-framework "$WRAP_DIR/ios_arm64/LiteRTLM.framework")
+fi
+if want_slice ios_sim_arm64; then
+  wrap_static_framework ios_sim_arm64 iPhoneSimulator 13.0
+  xcf_args+=(-framework "$WRAP_DIR/ios_sim_arm64/LiteRTLM.framework")
+fi
+if want_slice macos_arm64; then
+  wrap_static_framework macos_arm64 MacOSX 11.0
+  xcf_args+=(-framework "$WRAP_DIR/macos_arm64/LiteRTLM.framework")
+fi
 
 # Create LiteRTLM.xcframework using the wrapped static frameworks
 OUT_XCF="$WORKDIR/build/xcframeworks/LiteRTLM.xcframework"
@@ -128,11 +146,7 @@ rm -rf "$OUT_XCF"
 mkdir -p "$WORKDIR/build/xcframeworks"
 
 echo "==> Creating LiteRTLM.xcframework from wrapped static frameworks ..."
-xcodebuild -create-xcframework \
-  -framework "$WRAP_DIR/ios_arm64/LiteRTLM.framework" \
-  -framework "$WRAP_DIR/ios_sim_arm64/LiteRTLM.framework" \
-  -framework "$WRAP_DIR/macos_arm64/LiteRTLM.framework" \
-  -output "$OUT_XCF"
+xcodebuild -create-xcframework "${xcf_args[@]}" -output "$OUT_XCF"
 
 echo "    $(du -sh "$OUT_XCF" | awk '{print $1}') → $OUT_XCF"
 
@@ -195,9 +209,19 @@ wrap_slice() {
 PLIST
 }
 
-wrap_slice macos_arm64 MacOSX 11.0
-wrap_slice ios_arm64 iPhoneOS 13.0
-wrap_slice ios_sim_arm64 iPhoneSimulator 13.0
+gemma_args=()
+if want_slice ios_arm64; then
+  wrap_slice ios_arm64 iPhoneOS 13.0
+  gemma_args+=(-framework "$WRAP_DIR/ios_arm64/$FW_NAME.framework")
+fi
+if want_slice ios_sim_arm64; then
+  wrap_slice ios_sim_arm64 iPhoneSimulator 13.0
+  gemma_args+=(-framework "$WRAP_DIR/ios_sim_arm64/$FW_NAME.framework")
+fi
+if want_slice macos_arm64; then
+  wrap_slice macos_arm64 MacOSX 11.0
+  gemma_args+=(-framework "$WRAP_DIR/macos_arm64/$FW_NAME.framework")
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Create GemmaModelConstraintProvider.xcframework using the wrapped frameworks
@@ -206,11 +230,7 @@ OUT_XCF="$WORKDIR/build/xcframeworks/$FW_NAME.xcframework"
 rm -rf "$OUT_XCF"
 
 echo "==> Creating $FW_NAME.xcframework from wrapped frameworks ..."
-xcodebuild -create-xcframework \
-  -framework "$WRAP_DIR/ios_arm64/$FW_NAME.framework" \
-  -framework "$WRAP_DIR/ios_sim_arm64/$FW_NAME.framework" \
-  -framework "$WRAP_DIR/macos_arm64/$FW_NAME.framework" \
-  -output "$OUT_XCF"
+xcodebuild -create-xcframework "${gemma_args[@]}" -output "$OUT_XCF"
 
 echo "    $(du -sh "$OUT_XCF" | awk '{print $1}') → $OUT_XCF"
 

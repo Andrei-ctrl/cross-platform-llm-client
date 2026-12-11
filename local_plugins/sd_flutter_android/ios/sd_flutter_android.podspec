@@ -11,6 +11,20 @@ Pod::Spec.new do |s|
   s.swift_version    = '5.0'
   s.dependency 'Flutter'
 
+  sd_root = '$(PODS_TARGET_SRCROOT)/sd_cpp_src'
+
+  # PRIVATELM_IOS_WORKER_STUB=1 skips stable-diffusion.cpp. The iPhone
+  # cluster worker does not generate images; the full sources stay the
+  # default whenever that variable is unset.
+  worker_stub = ENV['PRIVATELM_IOS_WORKER_STUB'] == '1'
+
+  if worker_stub
+    s.prepare_command = 'bash "$(pwd)/../scripts/write_ios_worker_stub.sh"'
+    s.source_files = [
+      'Classes/**/*.{swift,h,m,mm}',
+      'sd_cpp_src/src/sd_stub.cpp',
+    ]
+  else
   s.prepare_command = <<-'CMD'
     set -e
     SD_SRC="$(pwd)/../android/src/main/cpp/stable-diffusion.cpp"
@@ -53,8 +67,6 @@ Pod::Spec.new do |s|
     fi
   CMD
 
-  sd_root = '$(PODS_TARGET_SRCROOT)/sd_cpp_src'
-
   s.source_files = [
     'Classes/**/*.{swift,h,m,mm}',
     'sd_cpp_src/src/**/*.cpp',
@@ -66,6 +78,7 @@ Pod::Spec.new do |s|
     'sd_cpp_src/ggml/src/ggml-metal/ggml-metal-ios.metal',
     'sd_cpp_src/thirdparty/zip.c',
   ]
+  end
 
   s.exclude_files = [
     'sd_cpp_src/ggml/src/ggml-cpu/amx/**/*',
