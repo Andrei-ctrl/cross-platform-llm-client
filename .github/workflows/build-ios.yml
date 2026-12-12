@@ -1,0 +1,134 @@
+name: Build PrivateLM iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "worker fits the free macOS runner and is enough for phone-cluster RPC. full also builds LiteRT and Stable Diffusion."
+        required: true
+        default: worker
+        type: choice
+        options:
+          - worker
+          - full
+      bundle_id:
+        description: "Bundle id for your Apple ID. com.orailnoor.privatelm belongs to another team and cannot be sideloaded."
+        required: true
+        default: com.andreictrl.privatelm
+        type: string
+      increased_memory:
+        description: "Keep increased-memory-limit. A free Apple ID cannot sign this entitlement."
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      PRIVATELM_IOS_WORKER_STUB: ${{ inputs.profile == 'worker' && '1' || '0' }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: ${{ inputs.profile == 'full' && 'recursive' || 'false' }}
+          lfs: ${{ inputs.profile == 'full' }}
+
+      - name: Check build environment
+        run: |
+          uname -m
+          xcodebuild -version
+          df -h /
+          test "$(uname -m)" = "arm64"
+          case "${{ inputs.bundle_id }}" in
+            *[!A-Za-z0-9.-]*|"") echo "bundle_id must be letters, digits, dots, and hyphens"; exit 1 ;;
+          esac
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android "$HOME/Library/Android/sdk" || true
+          rm -rf "$HOME/Library/Developer/CoreSimulator/Caches" || true
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          brew install cmake ninja
+          if [ "${{ inputs.profile }}" = "full" ]; then
+            brew install bazelisk git-lfs
+          fi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build llama.cpp with Metal and RPC
+        run: bash local_plugins/llama_flutter_android/scripts/build_llama_ios.sh
+
+      - name: Build LiteRT-LM frameworks
+        if: inputs.profile == 'full'
+        run: bash local_plugins/flutter_litert_lm/scripts/build_ios_frameworks.sh /tmp/LiteRTLMMinimal ios_arm64
+
+      - name: Stub LiteRT-LM frameworks
+        if: inputs.profile == 'worker'
+        run: bash local_plugins/flutter_litert_lm/scripts/stub_ios_frameworks.sh
+
+      - name: Prepare Stable Diffusion sources
+        if: inputs.profile == 'full'
+        run: |
+          cd local_plugins/sd_flutter_android/ios
+          ruby -e '
+            source = File.read("sd_flutter_android.podspec")
+            script = source[/prepare_command\s*=\s*<<-\x27CMD\x27\n(.*?)^\s*CMD\s*$/m, 1]
+            abort "Prepare command not found" unless script
+            print script
+          ' > /tmp/prepare-sd.sh
+          bash /tmp/prepare-sd.sh
+
+      - name: Prepare sideload signing
+        run: |
+          test -f local_plugins/llama_flutter_android/ios/llama_ios/lib/libllama_ios.a
+          test -d local_plugins/flutter_litert_lm/ios/Frameworks/LiteRTLM.xcframework
+          BUNDLE_ID="${{ inputs.bundle_id }}"
+          sed -i '' "s/com\\.orailnoor\\.privatelm/${BUNDLE_ID}/g" ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' '/DEVELOPMENT_TEAM/d' ios/Runner.xcodeproj/project.pbxproj
+          if [ "${{ inputs.increased_memory }}" != "true" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.kernel.increased-memory-limit" ios/Runner/Runner.entitlements
+          fi
+          echo "Bundle id: $BUNDLE_ID"
+          echo "Worker stub: $PRIVATELM_IOS_WORKER_STUB"
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Install CocoaPods
+        run: |
+          cd ios
+          pod install
+
+      - name: Build unsigned iOS application
+        run: flutter build ios --release --no-codesign
+
+      - name: Package IPA
+        run: |
+          mkdir -p output/Payload
+          cp -R build/ios/iphoneos/Runner.app output/Payload/
+          cd output
+          zip -qry PrivateLM.ipa Payload
+          shasum -a 256 PrivateLM.ipa
+          ls -lh PrivateLM.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrivateLM-iOS
+          path: output/PrivateLM.ipa
+          retention-days: 14
