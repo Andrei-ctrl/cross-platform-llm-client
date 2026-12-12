@@ -25,7 +25,26 @@ from xml.etree import ElementTree
 HOST = "127.0.0.1"
 PORT = 8787
 ROOT = Path(__file__).resolve().parent
-MARCH = Path.home() / "Downloads" / "01 - Ra3 Theme - Soviet March.mp3"
+MUSIC_DIR = ROOT.parent / "music"
+_AUDIO_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+}
+
+
+def music_file() -> Path | None:
+    if not MUSIC_DIR.is_dir():
+        return None
+    tracks = sorted(
+        path for path in MUSIC_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in _AUDIO_TYPES
+    )
+    return tracks[0] if tracks else None
+
+
 sys.path.insert(0, str(ROOT))
 from envfile import env  # noqa: E402
 from layer_split import SERVER_HOSTS, with_shares  # noqa: E402
@@ -857,7 +876,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, (ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
             return
         if path == "/march.mp3":
-            self._send_file(MARCH, "audio/mpeg")
+            track = music_file()
+            if track is None:
+                self._send(404, {"error": "not found"}, "application/json")
+                return
+            self._send_file(track, _AUDIO_TYPES[track.suffix.lower()])
             return
         if self.path == "/api/state":
             try:
