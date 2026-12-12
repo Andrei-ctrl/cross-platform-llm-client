@@ -27,6 +27,7 @@ class InferenceService extends GetxService {
   final loadedModelName = ''.obs;
   final tokenCount = 0.obs;
   final tokensPerSecond = 0.0.obs;
+  final speedLabel = 'tok/s'.obs;
   final contextTokensUsed = 0.obs;
   final contextTokensTotal = 0.obs;
   final modelLoadProgress = 0.0.obs;
@@ -279,10 +280,10 @@ class InferenceService extends GetxService {
     isGenerating.value = true;
     tokenCount.value = 0;
     tokensPerSecond.value = 0.0;
+    speedLabel.value = 'tok/s';
     generationSource.value = source;
     streamingText.value = '';
 
-    final startTime = DateTime.now();
     DateTime? firstVisibleTokenAt;
     Timer? tokenFlushTimer;
     final tokenFlushBuffer = StringBuffer();
@@ -313,6 +314,7 @@ class InferenceService extends GetxService {
           ? (maxTokens < settingMaxTokens ? maxTokens : settingMaxTokens)
           : settingMaxTokens;
 
+      var nativeStats = false;
       final result = await _engine!.generate(
         prompt: prompt,
         conversationHistory: conversationHistory,
@@ -323,6 +325,15 @@ class InferenceService extends GetxService {
         imagePath: imagePath,
         audioPath: audioPath,
         source: source,
+        onStats: (stats) {
+          if (!isCurrent() || stats.decodeTokens <= 0 || stats.decodeUs <= 0) {
+            return;
+          }
+          nativeStats = true;
+          tokenCount.value = stats.decodeTokens;
+          tokensPerSecond.value = stats.decodeTokens * 1000000 / stats.decodeUs;
+          speedLabel.value = 'tok/s';
+        },
         onToken: (rawToken) {
           if (!isCurrent()) return;
           var token = rawToken;
@@ -338,13 +349,22 @@ class InferenceService extends GetxService {
             if (token.isEmpty) return;
           }
           firstVisibleTokenAt ??= DateTime.now();
-          tokenCount.value++;
           streamingText.value += token;
-          final speedStart = firstVisibleTokenAt ?? startTime;
-          final elapsedSeconds =
-              DateTime.now().difference(speedStart).inMilliseconds / 1000.0;
-          if (elapsedSeconds > 0) {
-            tokensPerSecond.value = tokenCount.value / elapsedSeconds;
+          // Llama reports decode tokens from native code. LiteRT has no token
+          // count, so this rate is text chunks and is labelled that way.
+          // The first chunk is not divided into a near-zero interval.
+          if (!nativeStats) {
+            speedLabel.value = 'chunks/s';
+            final chunks = tokenCount.value;
+            if (chunks >= 1) {
+              final elapsedSeconds =
+                  DateTime.now().difference(firstVisibleTokenAt!).inMilliseconds /
+                      1000.0;
+              if (elapsedSeconds > 0) {
+                tokensPerSecond.value = chunks / elapsedSeconds;
+              }
+            }
+            tokenCount.value = chunks + 1;
           }
           if (loadedModelRuntime.value == 'litert') {
             tokenFlushBuffer.write(token);
@@ -475,6 +495,10 @@ class InferenceService extends GetxService {
   }) async {
     // Auto fast: if a LiteRT GPU load fails, retry this load on the CPU.
     // Nothing is remembered — the next load tries the GPU again.
+    final gpuLayerOverride =
+        _hive.getSetting<int>(AppConstants.keyGpuLayers, defaultValue: 0) ?? 0;
+    final threadOverride =
+        _hive.getSetting<int>(AppConstants.keyCpuThreads, defaultValue: 0) ?? 0;
     final fallbackToCpu = tryLiteRtGpu && liteRtPerformanceMode == 'auto_fast';
     Future<platform.LoadResult> loadOnCpu() {
       modelLoadProgress.value = 0.0;
@@ -488,6 +512,8 @@ class InferenceService extends GetxService {
         forceLiteRtCpu: true,
         clearLiteRtCache: true,
         enableLiteRtVision: enableLiteRtVision,
+        gpuLayerOverride: gpuLayerOverride,
+        threadOverride: threadOverride,
         onProgress: (p) => modelLoadProgress.value = _normalizeProgress(p),
       );
     }
@@ -504,6 +530,8 @@ class InferenceService extends GetxService {
         clearLiteRtCache: clearLiteRtCache,
         enableLiteRtVision: enableLiteRtVision,
         allowGgufGpu: allowGgufGpu,
+        gpuLayerOverride: gpuLayerOverride,
+        threadOverride: threadOverride,
         mmprojPath: mmprojPath,
         onProgress: (p) => modelLoadProgress.value = _normalizeProgress(p),
       );

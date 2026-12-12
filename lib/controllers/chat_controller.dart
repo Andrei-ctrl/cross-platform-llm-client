@@ -831,8 +831,9 @@ class ChatController extends GetxController {
       if (generationId != _generationSerial) return;
 
       // Stop streaming UI
-      final tps = inferenceMode == 'local'
-          ? Get.find<InferenceService>().tokensPerSecond.value
+      final inf = Get.find<InferenceService>();
+      final tps = inferenceMode == 'local' && inf.speedLabel.value == 'tok/s'
+          ? inf.tokensPerSecond.value
           : null;
       isStreaming.value = false;
       streamingAttachmentType.value = null;
@@ -909,7 +910,8 @@ class ChatController extends GetxController {
     if (!isLoading.value && !isStreaming.value) return;
     final partialResponse = streamingResponse.value.trim();
     if (partialResponse.isNotEmpty) {
-      final tps = Get.find<InferenceService>().tokensPerSecond.value;
+      final inf = Get.find<InferenceService>();
+      final tps = inf.speedLabel.value == 'tok/s' ? inf.tokensPerSecond.value : 0.0;
       _saveAssistantMessage(
         content: partialResponse,
         tokensPerSec: tps > 0 ? tps : null,

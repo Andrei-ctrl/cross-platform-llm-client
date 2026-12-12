@@ -49,6 +49,8 @@ class SettingsController extends GetxController {
   final temperature = 0.1.obs;
   final maxTokens = 512.obs;
   final contextSize = 2048.obs;
+  final gpuLayers = 0.obs;
+  final cpuThreads = 0.obs;
   final liteRtPerformanceMode = AppConstants.defaultLiteRtPerformanceMode.obs;
 
   final imageSteps = 1.obs;
@@ -201,6 +203,10 @@ class SettingsController extends GetxController {
     contextSize.value = _hive.getSetting(AppConstants.keyContextSize,
             defaultValue: AppConstants.defaultContextSize) ??
         AppConstants.defaultContextSize;
+    gpuLayers.value =
+        _hive.getSetting(AppConstants.keyGpuLayers, defaultValue: 0) ?? 0;
+    cpuThreads.value =
+        _hive.getSetting(AppConstants.keyCpuThreads, defaultValue: 0) ?? 0;
     liteRtPerformanceMode.value = _hive.getSetting(
           AppConstants.keyLiteRtPerformanceMode,
           defaultValue: AppConstants.defaultLiteRtPerformanceMode,
@@ -700,6 +706,16 @@ class SettingsController extends GetxController {
   Future<void> setContextSize(int value) async {
     contextSize.value = value;
     await _hive.setSetting(AppConstants.keyContextSize, value);
+  }
+
+  Future<void> setGpuLayers(int value) async {
+    gpuLayers.value = value;
+    await _hive.setSetting(AppConstants.keyGpuLayers, value);
+  }
+
+  Future<void> setCpuThreads(int value) async {
+    cpuThreads.value = value;
+    await _hive.setSetting(AppConstants.keyCpuThreads, value);
   }
 
   Future<void> setLiteRtPerformanceMode(String mode) async {

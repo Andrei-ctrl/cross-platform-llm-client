@@ -44,6 +44,22 @@ else()
     set(GGML_LLAMAFILE OFF CACHE BOOL "No FP16 NEON on ARMv7" FORCE)
 endif()
 
+# vulkan-shaders-gen is a host executable, and the shaders need a glslc
+# newer than the NDK's. A Windows PC without a host C++ compiler and the
+# Vulkan SDK cannot build that step; CPU and RPC still build.
+if(GGML_VULKAN AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+    find_program(_win_host_cxx NAMES clang++ g++ cl NO_CMAKE_FIND_ROOT_PATH)
+    find_program(_win_glslc NAMES glslc
+        HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin"
+        NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT _win_host_cxx OR NOT _win_glslc)
+        message(WARNING
+            "Android Vulkan needs a host C++ compiler and glslc from the Vulkan SDK. "
+            "This build is CPU and RPC only.")
+        set(GGML_VULKAN OFF CACHE BOOL "Enable Vulkan GPU backend" FORCE)
+    endif()
+endif()
+
 if(GGML_VULKAN)
     # The NDK ships vulkan.h but not vulkan.hpp/SPIR-V headers, and the
     # C++ headers must match vulkan.h exactly, so fetch one pinned set.
@@ -83,10 +99,18 @@ endif()
     # It inherits the Ninja generator but not its path, so hand it a host
     # toolchain that points at the same ninja binary and the host compilers.
     # System compilers only: the NDK's clang (also on PATH) targets Android.
-    find_program(_host_cc  NAMES clang gcc cc
-        PATHS /usr/bin /usr/local/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
-    find_program(_host_cxx NAMES clang++ g++ c++
-        PATHS /usr/bin /usr/local/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+        find_program(_host_cc NAMES clang gcc cl NO_CMAKE_FIND_ROOT_PATH)
+        find_program(_host_cxx NAMES clang++ g++ cl NO_CMAKE_FIND_ROOT_PATH)
+    else()
+        find_program(_host_cc  NAMES clang gcc cc
+            PATHS /usr/bin /usr/local/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        find_program(_host_cxx NAMES clang++ g++ c++
+            PATHS /usr/bin /usr/local/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    endif()
+    file(TO_CMAKE_PATH "${_host_cc}" _host_cc_cmake)
+    file(TO_CMAKE_PATH "${_host_cxx}" _host_cxx_cmake)
+    file(TO_CMAKE_PATH "${CMAKE_MAKE_PROGRAM}" _make_program_cmake)
     set(_vk_host_tc "${CMAKE_BINARY_DIR}/vk-shaders-gen-host-toolchain.cmake")
     file(WRITE "${_vk_host_tc}"
 "set(CMAKE_BUILD_TYPE Release)
@@ -95,9 +119,9 @@ set(CMAKE_CXX_FLAGS -O2)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE NEVER)
-set(CMAKE_C_COMPILER \"${_host_cc}\")
-set(CMAKE_CXX_COMPILER \"${_host_cxx}\")
-set(CMAKE_MAKE_PROGRAM \"${CMAKE_MAKE_PROGRAM}\" CACHE FILEPATH \"\")
+set(CMAKE_C_COMPILER \"${_host_cc_cmake}\")
+set(CMAKE_CXX_COMPILER \"${_host_cxx_cmake}\")
+set(CMAKE_MAKE_PROGRAM \"${_make_program_cmake}\" CACHE FILEPATH \"\")
 ")
     set(GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "${_vk_host_tc}" CACHE FILEPATH "" FORCE)
 
@@ -113,7 +137,8 @@ set(CMAKE_MAKE_PROGRAM \"${CMAKE_MAKE_PROGRAM}\" CACHE FILEPATH \"\")
     # shaders (cooperative matrix). Use a newer system glslc — e.g.
     # `brew install shaderc` — and only fall back to the NDK's.
     find_program(Vulkan_GLSLC_EXECUTABLE glslc
-        PATHS /opt/homebrew/bin /usr/local/bin ENV VULKAN_SDK
+        PATHS /opt/homebrew/bin /usr/local/bin
+              "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin"
         PATH_SUFFIXES bin
         NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
     if(NOT Vulkan_GLSLC_EXECUTABLE)

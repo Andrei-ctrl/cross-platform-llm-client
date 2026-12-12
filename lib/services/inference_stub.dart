@@ -8,6 +8,19 @@ bool get isRunning32Bit => false;
 
 Future<int> fileLength(String path) async => 0;
 
+class DecodeStats {
+  final int prefillTokens;
+  final int prefillUs;
+  final int decodeTokens;
+  final int decodeUs;
+  const DecodeStats({
+    required this.prefillTokens,
+    required this.prefillUs,
+    required this.decodeTokens,
+    required this.decodeUs,
+  });
+}
+
 class LoadResult {
   final bool success;
   final String message;
@@ -27,6 +40,7 @@ class LoadResult {
 
 class InferenceEngine {
   bool get ggufVisionLoaded => false;
+  DecodeStats? get lastPerf => null;
 
   Future<LoadResult> loadModel({
     required String modelPath,
@@ -38,6 +52,8 @@ class InferenceEngine {
     bool clearLiteRtCache = false,
     bool enableLiteRtVision = false,
     bool allowGgufGpu = false,
+    int gpuLayerOverride = 0,
+    int threadOverride = 0,
     String? mmprojPath,
     void Function(double)? onProgress,
   }) async {
@@ -58,6 +74,7 @@ class InferenceEngine {
     String? audioPath,
     String source = 'chat',
     void Function(String token)? onToken,
+    void Function(DecodeStats stats)? onStats,
   }) async {
     return 'ERROR: Local inference is not available on this platform. Use Cloud mode.';
   }

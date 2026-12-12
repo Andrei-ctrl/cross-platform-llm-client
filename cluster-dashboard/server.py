@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from datetime import datetime
@@ -27,7 +28,7 @@ ROOT = Path(__file__).resolve().parent
 MARCH = Path.home() / "Downloads" / "01 - Ra3 Theme - Soviet March.mp3"
 sys.path.insert(0, str(ROOT))
 from envfile import env  # noqa: E402
-from layer_split import with_shares  # noqa: E402
+from layer_split import SERVER_HOSTS, with_shares  # noqa: E402
 OLLAMA = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
 TAILSCALE = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe"
 SSH_HOST = env("SSH_HOST")
@@ -60,6 +61,8 @@ LAYER_NAMES = {
     "server-cpu": "CPU",
     "phone": "Metal",
     "cpu": "CPU",
+    "extra-gpu": "GPU",
+    "extra-cpu": "CPU",
 }
 
 # Tailscale names we know how to describe. Anything else still appears.
@@ -72,7 +75,16 @@ ROLES = {
 
 _lock = threading.Lock()
 _state_lock = threading.Lock()
-_cache = {"rpc_at": 0.0, "rpc": [], "server": None, "state": None, "state_at": 0.0}
+_cache = {
+    "rpc_at": 0.0,
+    "rpc": [],
+    "server": None,
+    "state": None,
+    "state_at": 0.0,
+    "endpoints": "",
+    "extra": [],
+    "scanned_ips": [],
+}
 _job = {"running": False, "action": "", "ok": None, "message": "", "model": ""}
 
 
@@ -187,11 +199,119 @@ def server_stats() -> dict:
     }
 
 
-def refresh_rpc() -> list[dict]:
+def configured_rpc_endpoints() -> list[str]:
+    return [part.strip() for part in RPC_ENDPOINTS.split(",") if part.strip()]
+
+
+def endpoint_host_port(endpoint: str) -> tuple[str, int] | None:
+    host, sep, port = endpoint.rpartition(":")
+    if not sep or not port.isdigit():
+        return None
+    return host, int(port)
+
+
+def known_worker_hosts() -> set[str]:
+    hosts = set(SERVER_HOSTS)
+    for value in (SERVER_PROBE_HOST, PHONE_PROBE_HOST):
+        if value:
+            hosts.add(value)
+    for endpoint in configured_rpc_endpoints() + [PC_ENDPOINT, PHONE_ENDPOINT, SERVER_ENDPOINT]:
+        parsed = endpoint_host_port(endpoint)
+        if parsed:
+            hosts.add(parsed[0])
+    hosts.discard("")
+    return hosts
+
+
+def worker_ports() -> list[int]:
+    ports = {50052, 50053, PC_PROBE_PORT, PHONE_PROBE_PORT, SERVER_PROBE_PORT}
+    for endpoint in configured_rpc_endpoints():
+        parsed = endpoint_host_port(endpoint)
+        if parsed:
+            ports.add(parsed[1])
+    return sorted(port for port in ports if port > 0)
+
+
+def rpc_targets() -> str:
+    saved = _cache.get("endpoints") or ""
+    return saved or RPC_ENDPOINTS
+
+
+def discover_extra_workers() -> dict:
+    """Online Tailscale machines that are not the three configured workers."""
+    peers = tailscale_peers()
+    known_names = {name for name in (PC_NAME, SERVER_NAME, PHONE_NAME) if name}
+    known_hosts = known_worker_hosts()
+    others = []
+    probes = []
+    for peer in peers:
+        if not peer.get("online"):
+            continue
+        if peer["name"] in known_names or peer["ip"] in known_hosts:
+            continue
+        others.append(peer)
+        for port in worker_ports():
+            probes.append((peer, port))
+
+    def hit(item: tuple[dict, int]) -> dict | None:
+        peer, port = item
+        if not port_open(peer["ip"], port, timeout=1.2):
+            return None
+        return {
+            "name": peer["name"],
+            "ip": peer["ip"],
+            "os": peer.get("os") or "",
+            "port": port,
+            "endpoint": f"{peer['ip']}:{port}",
+        }
+
+    added = []
+    if probes:
+        workers = min(8, len(probes))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for row in pool.map(hit, probes):
+                if row:
+                    added.append(row)
+    return {"others": others, "added": added}
+
+
+def merge_rpc_endpoints(added: list[dict]) -> str:
+    seen: set[str] = set()
+    ordered = []
+    for endpoint in configured_rpc_endpoints() + [row["endpoint"] for row in added]:
+        if endpoint in seen:
+            continue
+        seen.add(endpoint)
+        ordered.append(endpoint)
+    return ",".join(ordered)
+
+
+def scan_message(others: list[dict], added: list[dict], devices: list[dict]) -> str:
+    if not others:
+        return "No other machines are online on the tailnet."
+    if not added:
+        names = ", ".join(peer["name"] for peer in others)
+        return (
+            f"Besides the known machines, the tailnet has {names}. "
+            "None are listening on a worker port."
+        )
+    answered = {device["endpoint"] for device in devices}
+    ready = [row for row in added if row["endpoint"] in answered]
+    found = ", ".join(f"{row['name']} port {row['port']}" for row in added)
+    if ready:
+        return f"Added {found}. Layer shares were recalculated from the devices that answered."
+    return (
+        f"Found a worker port on {found}, but the server did not return their memory, "
+        "so the shares stay on the last successful reading."
+    )
+
+
+def refresh_rpc(force: bool = False) -> list[dict]:
     now = time.time()
     with _lock:
-        if now - _cache["rpc_at"] < 20 and _cache["rpc"]:
+        if not force and now - _cache["rpc_at"] < 20 and _cache["rpc"]:
             return list(_cache["rpc"])
+        targets = rpc_targets()
     devices = []
     try:
         proc = run(
@@ -202,7 +322,7 @@ def refresh_rpc() -> list[dict]:
                 "-o",
                 "ConnectTimeout=8",
                 SSH_HOST,
-                f"{LLAMA_CLI} --rpc {RPC_ENDPOINTS} --list-devices",
+                f"{LLAMA_CLI} --rpc {targets} --list-devices",
             ],
             timeout=25,
         )
@@ -226,7 +346,10 @@ def refresh_rpc() -> list[dict]:
         if devices:
             _cache["rpc"] = devices
             _cache["rpc_at"] = time.time()
-        return list(_cache["rpc"] or devices)
+            return list(devices)
+        if force:
+            return []
+        return list(_cache["rpc"] or [])
 
 
 def ollama_api(path: str, payload: dict | None = None, timeout: float = 8) -> tuple[int, dict | str]:
@@ -317,6 +440,72 @@ def listen_addresses(port: int) -> list[str]:
     return found
 
 
+def layer_note(machines: list[dict]) -> str:
+    bits = []
+    for machine in machines:
+        share = machine.get("layer_share")
+        if not share:
+            continue
+        parts = ", ".join(
+            f"{part['name']} {part['share'] * 100:.1f}%" for part in machine.get("layer_parts") or []
+        )
+        label = f"{machine['name']} {share * 100:.0f}%"
+        bits.append(f"{label} ({parts})" if parts else label)
+    lead = (
+        "Shares follow the free memory of devices that answered. "
+        "A GPU counts its free memory three times. "
+    )
+    if not bits:
+        return lead + "No RPC device answered, so nothing is assigned."
+    return lead + " ".join(bits) + "."
+
+
+def device_bytes(dev: dict) -> tuple[int, int]:
+    scale = 1024 * 1024
+    return dev["total_mib"] * scale, dev["free_mib"] * scale
+
+
+def parts_for_peer(peer: dict, split_by_endpoint: dict[str, list[dict]]) -> list[dict]:
+    keys = set()
+    named = LAYER_ENDPOINTS.get(peer["name"], "")
+    if named:
+        keys.add(named)
+    for endpoint in split_by_endpoint:
+        host = endpoint.rsplit(":", 1)[0]
+        if host == peer["ip"]:
+            keys.add(endpoint)
+        if SERVER_NAME and peer["name"] == SERVER_NAME and host in {"127.0.0.1", "localhost"}:
+            keys.add(endpoint)
+    parts = []
+    seen = set()
+    for key in keys:
+        for dev in split_by_endpoint.get(key, []):
+            ident = (dev.get("id"), dev.get("endpoint"), dev.get("kind"), dev.get("total_mib"))
+            if ident in seen:
+                continue
+            seen.add(ident)
+            parts.append(dev)
+    return parts
+
+
+def apply_extra_memory(item: dict, devs: list[dict]) -> None:
+    """RAM is the large buffer. A small buffer is an accelerator."""
+    big = [dev for dev in devs if dev["total_mib"] >= 8000]
+    small = [dev for dev in devs if dev["total_mib"] < 8000]
+    if big:
+        item["ram_total"] = sum(device_bytes(dev)[0] for dev in big)
+        item["ram_free"] = sum(device_bytes(dev)[1] for dev in big)
+    elif small:
+        item["ram_total"] = sum(device_bytes(dev)[0] for dev in small)
+        item["ram_free"] = sum(device_bytes(dev)[1] for dev in small)
+        item["gpu_only"] = True
+    if small:
+        item["gpus"] = [
+            {"name": "GPU", "total": device_bytes(dev)[0], "free": device_bytes(dev)[1]}
+            for dev in small
+        ]
+
+
 def build_state() -> dict:
     peers = tailscale_peers()
     local_total, local_free = memory_status()
@@ -339,6 +528,13 @@ def build_state() -> dict:
     for dev in with_shares(rpc, SPLIT_MODEL_MIB):
         split_by_endpoint.setdefault(dev["endpoint"], []).append(dev)
 
+    with _lock:
+        extra_rows = list(_cache.get("extra") or [])
+        scanned_ips = set(_cache.get("scanned_ips") or [])
+        scan_message_text = _cache.get("scan_message") or ""
+    extra_ips = {row["ip"] for row in extra_rows}
+    known_names = {name for name in (PC_NAME, SERVER_NAME, PHONE_NAME) if name}
+
     machines = []
     for peer in peers:
         item = dict(peer)
@@ -350,7 +546,7 @@ def build_state() -> dict:
         item["worker"] = None
         item["layer_share"] = None
         item["layer_parts"] = []
-        parts = split_by_endpoint.get(LAYER_ENDPOINTS.get(peer["name"], ""), [])
+        parts = parts_for_peer(peer, split_by_endpoint)
         if parts:
             item["layer_share"] = sum(part["share"] for part in parts)
             item["layer_parts"] = [
@@ -390,9 +586,22 @@ def build_state() -> dict:
                 item["ram_total"] = devs[0]["total_mib"] * 1024 * 1024
                 item["ram_free"] = devs[0]["free_mib"] * 1024 * 1024
             item["gpus"] = [{"name": "Apple GPU (Metal)", "total": item["ram_total"], "free": item["ram_free"]}] if item["worker"] == "up" else []
+        elif peer["name"] not in known_names:
+            if peer["ip"] in extra_ips:
+                item["worker"] = "up"
+            elif peer["ip"] in scanned_ips:
+                item["worker"] = "down"
+            extra_devs = [
+                dev
+                for endpoint, group in by_endpoint.items()
+                if endpoint.rsplit(":", 1)[0] == peer["ip"]
+                for dev in group
+            ]
+            if extra_devs:
+                apply_extra_memory(item, extra_devs)
         machines.append(item)
 
-    known = [m for m in machines if m["online"] and m["ram_total"]]
+    known = [m for m in machines if m["online"] and m["ram_total"] and not m.get("gpu_only")]
     # The phone's only pool is its Metal buffer, already stored as ram_*.
     # Discrete VRAM is extra memory on top of system RAM.
     discrete = [
@@ -436,6 +645,8 @@ def build_state() -> dict:
             }
         ],
         "job": job,
+        "layer_note": layer_note(machines),
+        "scan_message": scan_message_text,
         "error": None if srv.get("ok") or srv.get("total") or server_rpc else srv.get("error"),
     }
 
@@ -664,6 +875,12 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send(400, {"error": "bad json"}, "application/json")
             return
+        if self.path == "/api/layers/rebalance":
+            self._rebalance()
+            return
+        if self.path == "/api/tailnet/scan":
+            self._scan_tailnet()
+            return
         if self.path == "/api/extract":
             self._extract(data)
             return
@@ -682,6 +899,68 @@ class Handler(BaseHTTPRequestHandler):
             _job.update(running=True, action=action, ok=None, message="Working…", model=model)
         threading.Thread(target=run_job, args=(action, model), daemon=True).start()
         self._send(202, {"ok": True, "message": "Started."}, "application/json")
+
+    def _scan_tailnet(self) -> None:
+        try:
+            self._scan_tailnet_body()
+        except Exception as exc:  # noqa: BLE001
+            self._send(500, {"error": str(exc)}, "application/json")
+
+    def _scan_tailnet_body(self) -> None:
+        found = discover_extra_workers()
+        with _lock:
+            _cache["extra"] = found["added"]
+            _cache["scanned_ips"] = [peer["ip"] for peer in found["others"]]
+            _cache["endpoints"] = merge_rpc_endpoints(found["added"])
+        devices = refresh_rpc(force=True) if found["added"] else []
+        message = scan_message(found["others"], found["added"], devices)
+        with _lock:
+            _cache["scan_message"] = message
+        try:
+            with _state_lock:
+                state = build_state()
+                _cache["state"] = state
+                _cache["state_at"] = time.time()
+        except Exception as exc:  # noqa: BLE001
+            self._send(500, {"error": str(exc)}, "application/json")
+            return
+        self._send(
+            200,
+            {
+                "ok": True,
+                "added": [
+                    {"name": row["name"], "port": row["port"]}
+                    for row in found["added"]
+                ],
+                "devices": len(devices),
+                "message": message,
+                "note": state.get("layer_note") or "",
+            },
+            "application/json",
+        )
+
+    def _rebalance(self) -> None:
+        devices = refresh_rpc(force=True)
+        if not devices:
+            self._send(502, {"error": "No RPC device answered."}, "application/json")
+            return
+        try:
+            with _state_lock:
+                state = build_state()
+                _cache["state"] = state
+                _cache["state_at"] = time.time()
+        except Exception as exc:  # noqa: BLE001
+            self._send(500, {"error": str(exc)}, "application/json")
+            return
+        self._send(
+            200,
+            {
+                "ok": True,
+                "devices": len(devices),
+                "note": state.get("layer_note") or "",
+            },
+            "application/json",
+        )
 
     def _extract(self, data: dict) -> None:
         name = str(data.get("name") or "file")

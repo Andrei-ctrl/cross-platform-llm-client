@@ -4,6 +4,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -11,6 +13,55 @@ import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Coalesce token text so Flutter is not woken once per token. */
+private class TokenPump(
+    private val isStopping: AtomicBoolean,
+    private val emit: (String) -> Unit,
+) {
+    private val pending = StringBuilder()
+    private val handler = Handler(Looper.getMainLooper())
+    private var scheduled = false
+    private var started = false
+
+    fun add(token: String) {
+        if (isStopping.get()) return
+        val immediate = synchronized(pending) {
+            pending.append(token)
+            val flushNow = !started || token.startsWith("\u0001perf")
+            started = true
+            flushNow
+        }
+        if (immediate) {
+            handler.post { flush() }
+            return
+        }
+        synchronized(pending) {
+            if (!scheduled) {
+                scheduled = true
+                handler.postDelayed({ flush() }, 40)
+            }
+        }
+    }
+
+    fun flush() {
+        val text = synchronized(pending) {
+            scheduled = false
+            val value = pending.toString()
+            pending.setLength(0)
+            value
+        }
+        if (text.isNotEmpty() && !isStopping.get()) emit(text)
+    }
+
+    fun finish(after: () -> Unit) {
+        handler.removeCallbacksAndMessages(null)
+        handler.post {
+            flush()
+            after()
+        }
+    }
+}
 
 class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
     private lateinit var context: Context
@@ -144,6 +195,9 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
             previous?.let { nativeStop(); it.join() }
             isStopping.set(false)
             try {
+                val pump = TokenPump(isStopping) { text ->
+                    flutterApi.onToken(text) {}
+                }
                 nativeGenerate(
                     request.prompt,
                     null,
@@ -163,24 +217,12 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
                     request.seed ?: -1L,  // Use -1 for random seed
                     request.penalizeNewline
                 ) { token ->
-                    if (!isStopping.get()) {
-                        scope.launch {
-                            withContext(Dispatchers.Main) {
-                                flutterApi.onToken(token) { result ->
-                                    // Handle result if needed
-                                }
-                            }
-                        }
-                    }
+                    pump.add(token)
                 }
 
-                if (!isStopping.get()) {
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onDone { result ->
-                                // Handle result if needed
-                            }
-                        }
+                pump.finish {
+                    if (!isStopping.get()) {
+                        flutterApi.onDone {}
                     }
                 }
 
@@ -276,6 +318,9 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
                     android.util.Log.i(TAG, "Image turn: message $imageIndex of ${request.messages.size}, " +
                         "marker in prompt=${formattedPrompt.contains(MEDIA_MARKER)}")
                 }
+                val pump = TokenPump(isStopping) { text ->
+                    flutterApi.onToken(text) {}
+                }
                 nativeGenerate(
                     formattedPrompt,
                     imagePath,
@@ -295,24 +340,12 @@ class LlamaFlutterAndroidPlugin : FlutterPlugin, LlamaHostApi, ActivityAware {
                     request.seed ?: -1L,  // Use -1 for random seed
                     request.penalizeNewline
                 ) { token ->
-                    if (!isStopping.get()) {
-                        scope.launch {
-                            withContext(Dispatchers.Main) {
-                                flutterApi.onToken(token) { result ->
-                                    // Handle result if needed
-                                }
-                            }
-                        }
-                    }
+                    pump.add(token)
                 }
 
-                if (!isStopping.get()) {
-                    scope.launch {
-                        withContext(Dispatchers.Main) {
-                            flutterApi.onDone { result ->
-                                // Handle result if needed
-                            }
-                        }
+                pump.finish {
+                    if (!isStopping.get()) {
+                        flutterApi.onDone {}
                     }
                 }
 

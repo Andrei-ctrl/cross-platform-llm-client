@@ -830,8 +830,10 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeLoadMo
     // Context parameters with memory optimizations for low-end devices
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = ctx_size;
-    ctx_params.n_threads = n_threads;
-    ctx_params.n_threads_batch = n_threads;
+    const int threads = (int)n_threads;
+    ctx_params.n_threads = threads;
+    // Prompt eval can use more threads than token-by-token decode.
+    ctx_params.n_threads_batch = std::max(threads, std::min(threads * 2, 8));
     
     // Memory optimization: reduce memory usage by limiting batch processing
     ctx_params.n_batch = 512;  // Process smaller batches to reduce memory spikes
@@ -980,6 +982,8 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
     }
 
     llama_batch batch = llama_batch_init(512, 0, 1);
+    const auto prefill_begin = std::chrono::steady_clock::now();
+    int prefill_new_tokens = 0;
 
     if (with_image) {
         // Image turn: tokenize text + image into chunks and evaluate them from
@@ -1051,6 +1055,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
             return;
         }
         g_n_past = (int)new_n_past;
+        prefill_new_tokens = (int)new_n_past;
         g_cache_reusable = false;
     } else {
 
@@ -1152,6 +1157,7 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
     // The KV cache now holds exactly the prompt.
     g_n_past = (int)tokens.size();
     g_cached_tokens = tokens;
+    prefill_new_tokens = (int)tokens.size() - (int)n_keep;
     }  // end text-only prompt path
 
     // Create sampler chain with all parameters
@@ -1222,6 +1228,20 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
 
     // Generation loop
     LOGI("Starting generation loop: max_tokens=%lld", max_tokens);
+    const auto decode_begin = std::chrono::steady_clock::now();
+    int decode_tokens = 0;
+    auto emit_perf = [&]() {
+        const long long prefill_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            decode_begin - prefill_begin).count();
+        const long long decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - decode_begin).count();
+        char buf[96];
+        snprintf(buf, sizeof(buf), "\x01perf %d %lld %d %lld",
+                 prefill_new_tokens, prefill_us, decode_tokens, decode_us);
+        jstring stats = env->NewStringUTF(buf);
+        env->CallObjectMethod(g_token_callback, invokeMethod, stats);
+        env->DeleteLocalRef(stats);
+    };
     for (int i = 0; i < max_tokens && !g_stop_flag; i++) {
         llama_token new_token_id = llama_sampler_sample(g_sampler, g_ctx, -1);
 
@@ -1264,7 +1284,10 @@ Java_com_write4me_llama_1flutter_1android_LlamaFlutterAndroidPlugin_nativeGenera
         // Update position counter after each generated token
         g_n_past++;
         if (g_cache_reusable) g_cached_tokens.push_back(new_token_id);
+        decode_tokens++;
+        if (decode_tokens == 1 || decode_tokens % 16 == 0) emit_perf();
     }
+    if (decode_tokens > 0 && g_token_callback != nullptr) emit_perf();
     LOGI("Generation loop finished.");
 
     if (g_token_callback != nullptr) {

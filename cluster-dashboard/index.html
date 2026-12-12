@@ -59,7 +59,7 @@ button.copy{margin-top:8px;padding:4px 8px;font-size:12px}
 <main><section class="stats" aria-label="Cluster overview">
 <article class="plate"><svg class="stat-icon" aria-hidden="true"><use href="#i-users"/></svg><div><div class="stat-label">Units on duty</div><div class="stat-value" id="stat-online">—</div></div></article><article class="plate"><svg class="stat-icon" aria-hidden="true"><use href="#i-db"/></svg><div><div class="stat-label">Collective memory</div><div class="stat-value" id="stat-memory">—</div></div></article><article class="plate"><svg class="stat-icon" aria-hidden="true"><use href="#i-chip"/></svg><div><div class="stat-label">Accelerator reserves</div><div class="stat-value" id="stat-gpu">—</div></div></article><article class="plate"><svg class="stat-icon" aria-hidden="true"><use href="#i-box"/></svg><div><div class="stat-label">Free capacity</div><div class="stat-value" id="stat-free">—</div></div></article><article class="plate"><svg class="stat-icon" aria-hidden="true"><use href="#i-helmet"/></svg><div><div class="stat-label">Active workers</div><div class="stat-value" id="stat-workers">—</div></div></article>
 </section><div class="main-grid"><section class="panel" aria-labelledby="machines-title"><h2 class="panel-title" id="machines-title"><svg aria-hidden="true"><use href="#i-gear"/></svg><span>Machines of the Collective</span></h2><div class="panel-inner"><table class="machine-table"><thead><tr><th>Machine</th><th>Memory</th><th>GPU</th><th>Layers</th><th>Worker</th></tr></thead><tbody id="machines"></tbody></table><div class="note"><svg aria-hidden="true"><use href="#i-info"/></svg><div id="cluster-models">Reading the collective…</div></div></div></section>
-<section class="panel deploy" aria-labelledby="deploy-title"><h2 id="deploy-title" class="panel-title"><svg aria-hidden="true"><use href="#i-star"/></svg><span>Model Deployment</span></h2><div class="panel-inner"><div class="service"><svg aria-hidden="true"><use href="#i-server"/></svg><div><div class="service-title">Ollama on this PC</div><span class="small" id="ollama-status">Checking…</span></div></div><label for="model" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">Select model</label><select id="model" class="model-select"><option value="">Loading models…</option></select><div class="buttons"><button class="btn online-btn" id="start" type="button"><span class="dot"></span>Start Ollama</button><button class="btn deploy-btn" id="load" type="button"><svg aria-hidden="true"><use href="#i-upload"/></svg>Deploy model</button></div><div class="loaded"><svg aria-hidden="true"><use href="#i-layers"/></svg><span id="loaded">Nothing loaded in memory.</span></div><div id="notice" class="notice" role="status" aria-live="polite"></div><div class="factory-art" aria-hidden="true"></div></div></section></div>
+<section class="panel deploy" aria-labelledby="deploy-title"><h2 id="deploy-title" class="panel-title"><svg aria-hidden="true"><use href="#i-star"/></svg><span>Model Deployment</span></h2><div class="panel-inner"><div class="service"><svg aria-hidden="true"><use href="#i-server"/></svg><div><div class="service-title">Ollama on this PC</div><span class="small" id="ollama-status">Checking…</span></div></div><label for="model" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">Select model</label><select id="model" class="model-select"><option value="">Loading models…</option></select><div class="buttons"><button class="btn online-btn" id="start" type="button"><span class="dot"></span>Start Ollama</button><button class="btn deploy-btn" id="load" type="button"><svg aria-hidden="true"><use href="#i-upload"/></svg>Deploy model</button></div><button class="btn online-btn" id="rebalance" type="button" style="width:100%;margin:0 0 10px">Check devices</button><button class="btn online-btn" id="scan-tailnet" type="button" style="width:100%;margin:0 0 16px">Scan tailnet</button><div class="loaded"><svg aria-hidden="true"><use href="#i-layers"/></svg><span id="loaded">Nothing loaded in memory.</span></div><div id="notice" class="notice" role="status" aria-live="polite"></div><div class="factory-art" aria-hidden="true"></div></div></section></div>
 <section class="panel chat-panel" aria-labelledby="chat-title"><h2 id="chat-title" class="panel-title"><svg aria-hidden="true"><use href="#i-star"/></svg><span>Radio Room</span></h2><div class="panel-inner"><div id="chat-with" class="small">Load a model, then send a message here.</div><div id="transcript" class="transcript"></div><div id="attachments" class="attachments"></div><form id="chat-form" class="chat-form"><input id="chat-file" type="file" multiple hidden accept="image/*,.txt,.md,.pdf,.docx,.json,.csv,.py,.js,.ts,.html,.xml,.log"><button id="chat-attach" class="btn quiet" type="button">Attach</button><input id="chat-input" type="text" placeholder="Message the loaded model" autocomplete="off"><button id="chat-send" class="btn deploy-btn" type="submit">Send</button><button id="chat-clear" class="btn quiet" type="button">Clear</button></form></div></section>
 </main><footer class="foot"><span><strong>Compute Kombinat</strong> · Every token for the collective</span><span id="footer-status">Live cluster</span></footer></div>
 <script>
@@ -136,7 +136,7 @@ async function refresh() {
   $("machines").innerHTML = (data.machines || []).map(machineRow).join("");
   const clusterNote = (data.cluster_models || []).map((m) => `${m.name} · ${m.where}. ${m.note}`).join(" ");
   const err = data.error ? `<strong>Server check failed:</strong> ${esc(data.error)} ` : "";
-  $("cluster-models").innerHTML = `${err}<strong>Current test model:</strong> ${esc(clusterNote)} <strong>Layer distribution:</strong> this PC 50% (GTX 1050 40%, CPU 10%), server 38% (GTX 960M 22.8%, CPU 15.2%), iPhone 12%. A device never gets more of the model than its memory can hold.`;
+  $("cluster-models").innerHTML = `${err}<strong>Current test model:</strong> ${esc(clusterNote)} <strong>Layer distribution:</strong> ${esc(data.layer_note || "Waiting for devices.")}`;
 
   const sel = $("model");
   const current = sel.value;
@@ -159,8 +159,16 @@ async function refresh() {
   $("loaded").textContent = loadedNames.length ? `In memory: ${loadedNames.join(", ")}` : "Nothing loaded in memory.";
   if (!chatBusy) renderChat();
   const job = $("notice");
-  job.textContent = data.job.message || "";
-  job.className = "notice" + (data.job.message ? " visible" : "") + (data.job.ok === false ? " err" : data.job.ok ? " okmsg" : "");
+  if (data.job.message) {
+    job.textContent = data.job.message;
+    job.className = "notice visible" + (data.job.ok === false ? " err" : data.job.ok ? " okmsg" : "");
+  } else if (data.scan_message) {
+    job.textContent = data.scan_message;
+    job.className = "notice visible okmsg";
+  } else {
+    job.textContent = "";
+    job.className = "notice";
+  }
 }
 
 async function post(url, body) {
@@ -170,6 +178,51 @@ async function post(url, body) {
 
 $("start").onclick = () => post("/api/ollama/start");
 $("load").onclick = () => post("/api/ollama/load", { model: $("model").value });
+$("rebalance").onclick = async () => {
+  const button = $("rebalance");
+  button.disabled = true;
+  button.textContent = "Checking…";
+  let failure = "";
+  try {
+    const res = await fetch("/api/layers/rebalance", { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "Could not reach the devices");
+  } catch (err) {
+    failure = err.message || String(err);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Check devices";
+  }
+  await refresh();
+  if (failure) {
+    $("notice").textContent = failure;
+    $("notice").className = "notice visible err";
+  }
+};
+$("scan-tailnet").onclick = async () => {
+  const button = $("scan-tailnet");
+  button.disabled = true;
+  button.textContent = "Scanning…";
+  let message = "";
+  let failed = false;
+  try {
+    const res = await fetch("/api/tailnet/scan", { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "Could not scan the tailnet");
+    message = body.message || "";
+  } catch (err) {
+    failed = true;
+    message = err.message || String(err);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Scan tailnet";
+  }
+  await refresh();
+  if (message) {
+    $("notice").textContent = message;
+    $("notice").className = "notice visible" + (failed ? " err" : " okmsg");
+  }
+};
 
 const chat = [];
 const pending = [];

@@ -53,6 +53,13 @@ class AppConstants {
   static const String keyTemperature = 'temperature';
   static const String keyMaxTokens = 'max_tokens';
   static const String keyContextSize = 'context_size';
+
+  /// 0 = automatic. A positive value is the GPU layer count requested on the
+  /// next GGUF load (Metal on iOS, Vulkan on Android).
+  static const String keyGpuLayers = 'gpu_layers';
+
+  /// 0 = automatic. A positive value is n_threads for the next GGUF load.
+  static const String keyCpuThreads = 'cpu_threads';
   static const String keyHapticsEnabled = 'haptics_enabled';
   static const String keyAutoUpdateCheck = 'auto_update_check';
   static const String keyLastUpdateCheck = 'last_update_check';

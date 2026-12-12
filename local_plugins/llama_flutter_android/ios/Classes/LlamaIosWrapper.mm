@@ -1,6 +1,8 @@
 #import "LlamaIosWrapper.h"
 #include "llama.h"
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <vector>
 #include <string>
 #include <cstring>
@@ -17,6 +19,20 @@ static llama_sampler*      g_sampler  = nullptr;
 static std::atomic<bool>   g_stop_flag{false};
 static int                 g_n_past   = 0;
 static int                 g_system_prompt_length = 0;
+// Tokens currently in sequence 0, in order. The next turn keeps the shared
+// prefix and decodes only the new tail, instead of appending the whole prompt
+// after the previous one.
+static std::vector<llama_token> g_cached_tokens;
+
+static void emitPerf(LlamaTokenCallback callback, int prefillTokens, long long prefillUs,
+                     int decodeTokens, long long decodeUs) {
+    if (!callback) return;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "\x01perf %d %lld %d %lld",
+             prefillTokens, prefillUs, decodeTokens, decodeUs);
+    NSString* line = [NSString stringWithUTF8String:buf];
+    if (line) callback(line);
+}
 
 // UTF-8 helpers (identical logic to jni_wrapper.cpp)
 static bool isValidUTF8(const char* str, size_t len) {
@@ -96,7 +112,8 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx           = contextSize;
     ctx_params.n_threads       = nThreads;
-    ctx_params.n_threads_batch = nThreads;
+    // Prompt eval can use more threads than token-by-token decode.
+    ctx_params.n_threads_batch = std::max(nThreads, std::min(nThreads * 2, 8));
     ctx_params.n_batch         = 512;
 
     g_ctx = llama_init_from_model(g_model, ctx_params);
@@ -116,6 +133,7 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     }
 
     g_n_past = 0;
+    g_cached_tokens.clear();
     LOGI("Model loaded successfully");
     if (progressCallback) progressCallback(1.0);
 }
@@ -162,39 +180,56 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     tokens.resize(actual);
 
     const int n_ctx = llama_n_ctx(g_ctx);
-
-    // Sliding window KV cache (mirrors Android: discard oldest 25%)
-    if (g_n_past + (int)tokens.size() > n_ctx) {
-        const int n_discard = n_ctx / 4;
-        LOGI("Context full, shifting KV cache by %d tokens", n_discard);
-        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, n_discard);
-        llama_memory_seq_add(llama_get_memory(g_ctx), 0, n_discard, -1, -n_discard);
-        g_n_past = std::max(0, g_n_past - n_discard);
+    const int reserve = std::min(std::max(maxTokens, 64), n_ctx / 2);
+    const int budget = n_ctx - reserve;
+    if ((int)tokens.size() > budget && budget > 1) {
+        const int head = std::min(256, budget / 4);
+        std::vector<llama_token> trimmed(tokens.begin(), tokens.begin() + head);
+        trimmed.insert(trimmed.end(), tokens.end() - (budget - head), tokens.end());
+        tokens.swap(trimmed);
     }
 
-    // Decode prompt in batches
+    // Keep the cached prefix. Drop the rest so this prompt is not appended
+    // after the previous turn. Decode at least the last token for logits.
+    size_t n_keep = 0;
+    while (n_keep < g_cached_tokens.size() && n_keep < tokens.size() &&
+           g_cached_tokens[n_keep] == tokens[n_keep]) {
+        n_keep++;
+    }
+    if (!tokens.empty() && n_keep >= tokens.size()) n_keep = tokens.size() - 1;
+    llama_memory_seq_rm(llama_get_memory(g_ctx), 0, (llama_pos)n_keep, -1);
+    g_cached_tokens.resize(n_keep);
+    g_n_past = (int)n_keep;
+
+    const auto prefill_begin = std::chrono::steady_clock::now();
     {
         llama_batch batch = llama_batch_init(512, 0, 1);
-        int i = 0;
-        while (i < (int)tokens.size()) {
+        int processed = (int)n_keep;
+        while (processed < (int)tokens.size()) {
             batch.n_tokens = 0;
-            while (batch.n_tokens < 512 && i < (int)tokens.size()) {
-                batch.token[batch.n_tokens]     = tokens[i];
-                batch.pos[batch.n_tokens]       = g_n_past + i;
+            const int batch_size = std::min((int)tokens.size() - processed, 512);
+            for (int i = 0; i < batch_size; i++) {
+                batch.token[batch.n_tokens]     = tokens[processed + i];
+                batch.pos[batch.n_tokens]       = processed + i;
                 batch.n_seq_id[batch.n_tokens]  = 1;
                 batch.seq_id[batch.n_tokens][0] = 0;
-                batch.logits[batch.n_tokens]    = (i == (int)tokens.size() - 1) ? 1 : 0;
+                batch.logits[batch.n_tokens]    = (processed + i == (int)tokens.size() - 1) ? 1 : 0;
                 batch.n_tokens++;
-                i++;
             }
             if (llama_decode(g_ctx, batch) != 0) {
                 llama_batch_free(batch);
                 [NSException raise:@"LlamaDecodeError" format:@"llama_decode failed during prompt evaluation"];
             }
+            processed += batch_size;
         }
-        g_n_past += (int)tokens.size();
         llama_batch_free(batch);
     }
+    g_n_past = (int)tokens.size();
+    g_cached_tokens = tokens;
+    const auto prefill_end = std::chrono::steady_clock::now();
+    const int prefill_tokens = (int)tokens.size() - (int)n_keep;
+    const long long prefill_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        prefill_end - prefill_begin).count();
 
     // Build sampler chain — mirrors jni_wrapper.cpp exactly
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
@@ -248,6 +283,13 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     // Generation loop
     const llama_token eos_token = llama_vocab_eos(g_vocab);
     std::string partial_token;
+    int decode_tokens = 0;
+    const auto decode_begin = std::chrono::steady_clock::now();
+    auto emit_decode_stats = [&]() {
+        const long long decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - decode_begin).count();
+        emitPerf(tokenCallback, prefill_tokens, prefill_us, decode_tokens, decode_us);
+    };
 
     for (int i = 0; i < maxTokens && !g_stop_flag; i++) {
         llama_token token_id = llama_sampler_sample(g_sampler, g_ctx, -1);
@@ -283,7 +325,11 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
         }
         llama_batch_free(next_batch);
         g_n_past++;
+        g_cached_tokens.push_back(token_id);
+        decode_tokens++;
+        if (decode_tokens == 1 || decode_tokens % 16 == 0) emit_decode_stats();
     }
+    if (decode_tokens > 0) emit_decode_stats();
 
     // Emit remaining partial token
     if (!partial_token.empty() && !g_stop_flag) {
@@ -303,6 +349,7 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
     if (g_model)   { llama_model_free(g_model);      g_model   = nullptr; }
     g_vocab  = nullptr;
     g_n_past = 0;
+    g_cached_tokens.clear();
 }
 
 - (BOOL)isModelLoaded {
@@ -320,14 +367,16 @@ static std::string sanitizeUTF8(const char* str, size_t len) {
 
 - (void)clearContext {
     if (g_ctx) {
-        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, g_system_prompt_length, -1);
-        g_n_past = g_system_prompt_length;
-        LOGI("Context cleared, keeping %d system prompt tokens", g_system_prompt_length);
+        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, -1);
+        g_n_past = 0;
+        g_cached_tokens.clear();
+        LOGI("Context cleared");
     }
 }
 
 - (void)setSystemPromptLength:(int)length {
     g_system_prompt_length = length;
+    (void)g_system_prompt_length;
 }
 
 @end

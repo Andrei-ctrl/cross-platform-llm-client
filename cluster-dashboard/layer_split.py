@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Split llama.cpp layers by device power, capped by each device's memory.
+"""Split llama.cpp layers by the free memory of the devices that answered.
 
-Target shares while the model fits on every device:
-
-- this PC, 50% total: GTX 1050 40%, CPU 10%
-- server, the remaining 38%: GTX 960M 22.8%, CPU 15.2%
-- iPhone Metal: 12%
-
-Inside each computer the GPU still gets more than the CPU. A device never
-receives a larger share than its memory can hold; the leftover moves to
-devices that still have room, in proportion to these weights.
+Each device's weight is its free memory. A GPU, including the phone, counts
+that memory three times so a small card is not lost under a large CPU.
+A device that did not answer is absent and gets nothing. Nobody is given
+more of the model than its own memory can hold; the leftover moves to
+devices that still have room, in proportion to the same weights.
 """
 
 from __future__ import annotations
@@ -31,14 +27,10 @@ PHONE_HOST = env("PHONE_HOST")
 PC_HOST = env("PC_HOST")
 SERVER_HOSTS = {host.strip() for host in env("SERVER_HOSTS").split(",") if host.strip()}
 
-WEIGHT = {
-    "gpu": 400,
-    "pc-cpu": 100,
-    "server-gpu": 228,
-    "server-cpu": 152,
-    "phone": 120,
-    "cpu": 100,
-}
+GPU_KINDS = {"gpu", "server-gpu", "phone", "extra-gpu"}
+# A GPU's free memory is worth more than the same amount of CPU memory,
+# otherwise a 16 GB CPU would take almost every layer from a 2 GB card.
+GPU_BOOST = 3
 
 
 def ssh(remote: str, timeout: float = 120) -> subprocess.CompletedProcess:
@@ -69,7 +61,19 @@ def classify(endpoint: str, total_mib: int, seen_pc: int) -> tuple[str, int]:
     if host == PC_HOST:
         kind = "gpu" if seen_pc == 0 else "pc-cpu"
         return kind, seen_pc + 1
-    return "cpu", seen_pc
+    # A worker found on the tailnet, outside the three configured machines.
+    # A small buffer is a GPU; a large one is that machine's RAM.
+    return ("extra-gpu" if 0 < total_mib < 8000 else "extra-cpu"), seen_pc
+
+
+def resource_weight(kind: str, free_mib: int, total_mib: int) -> int:
+    """Free memory is the resource. Empty devices fall back to their total."""
+    usable = free_mib if free_mib > 0 else max(total_mib, 0)
+    if usable <= 0:
+        return 0
+    if kind in GPU_KINDS:
+        usable *= GPU_BOOST
+    return usable
 
 
 def with_shares(raw: list[dict], size_mib: float) -> list[dict]:
@@ -78,17 +82,20 @@ def with_shares(raw: list[dict], size_mib: float) -> list[dict]:
     seen_pc = 0
     for dev in raw:
         endpoint = dev["endpoint"]
-        kind, seen_pc = classify(endpoint, int(dev["total_mib"]), seen_pc)
+        total = int(dev["total_mib"])
+        free = int(dev["free_mib"])
+        kind, seen_pc = classify(endpoint, total, seen_pc)
         devices.append(
             {
                 "id": dev.get("id") or "",
                 "endpoint": endpoint,
-                "total_mib": dev["total_mib"],
-                "free_mib": dev["free_mib"],
+                "total_mib": total,
+                "free_mib": free,
                 "kind": kind,
-                "weight": WEIGHT[kind],
+                "weight": resource_weight(kind, free, total),
             }
         )
+    devices = [device for device in devices if device["weight"] > 0]
     if devices:
         assign(devices, size_mib)
     return devices

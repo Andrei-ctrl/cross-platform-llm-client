@@ -706,6 +706,33 @@ class SettingsView extends GetView<SettingsController> {
               : 'Context this large will eat all your RAM!',
         );
       })(),
+      _modelParameterSlider(
+        context,
+        label: 'GPU layers',
+        value: controller.gpuLayers.value.toDouble(),
+        min: 0,
+        max: 99,
+        divisions: 99,
+        safeMax: 99,
+        onChanged: (v) => controller.setGpuLayers(v.toInt()),
+        displayValue:
+            controller.gpuLayers.value == 0 ? 'Auto' : '${controller.gpuLayers.value}',
+        warning: '',
+      ),
+      _modelParameterSlider(
+        context,
+        label: 'CPU threads',
+        value: controller.cpuThreads.value.toDouble(),
+        min: 0,
+        max: 8,
+        divisions: 8,
+        safeMax: 8,
+        onChanged: (v) => controller.setCpuThreads(v.toInt()),
+        displayValue: controller.cpuThreads.value == 0
+            ? 'Auto'
+            : '${controller.cpuThreads.value}',
+        warning: '',
+      ),
     ]);
   }
 

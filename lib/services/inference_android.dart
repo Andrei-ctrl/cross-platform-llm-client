@@ -16,7 +16,44 @@ bool get isRunning32Bit =>
 
 Future<int> fileLength(String path) => File(path).length();
 
-/// Result from model loading.
+/// Native decode counters. Text callbacks are not tokens: UTF-8 pieces and
+/// LiteRT chunks can bundle or split them, so speed uses these instead.
+class DecodeStats {
+  final int prefillTokens;
+  final int prefillUs;
+  final int decodeTokens;
+  final int decodeUs;
+  const DecodeStats({
+    required this.prefillTokens,
+    required this.prefillUs,
+    required this.decodeTokens,
+    required this.decodeUs,
+  });
+}
+
+const _perfMarker = '\u0001perf ';
+
+DecodeStats? _decodeStatsIn(String chunk) {
+  final at = chunk.indexOf(_perfMarker);
+  if (at < 0) return null;
+  final parts = chunk.substring(at + _perfMarker.length).trim().split(RegExp(r'\s+'));
+  if (parts.length < 4) return null;
+  final nums = parts.take(4).map(int.tryParse).toList();
+  if (nums.any((n) => n == null)) return null;
+  return DecodeStats(
+    prefillTokens: nums[0]!,
+    prefillUs: nums[1]!,
+    decodeTokens: nums[2]!,
+    decodeUs: nums[3]!,
+  );
+}
+
+/// Text before a native stats trailer, if that chunk carried one.
+String _textBeforePerf(String chunk) {
+  final at = chunk.indexOf(_perfMarker);
+  return at < 0 ? chunk : chunk.substring(0, at);
+}
+
 class LoadResult {
   final bool success;
   final String message;
@@ -49,6 +86,7 @@ class InferenceEngine {
   bool get ggufVisionLoaded => _ggufVisionLoaded;
   bool _disposed = false;
   bool _hasLoadedModel = false;
+  DecodeStats? lastPerf;
   String? _liteConversationSystemPrompt;
   double? _liteConversationTemperature;
   bool _liteConversationHasMessages = false;
@@ -67,6 +105,8 @@ class InferenceEngine {
     bool clearLiteRtCache = false,
     bool enableLiteRtVision = false,
     bool allowGgufGpu = true,
+    int gpuLayerOverride = 0,
+    int threadOverride = 0,
     String? mmprojPath,
     void Function(double)? onProgress,
   }) async {
@@ -115,8 +155,10 @@ class InferenceEngine {
       print('[Inference]   Free RAM: ${gpu.freeRamBytes ~/ 1024 ~/ 1024}MB');
       print('[Inference]   Recommended layers: ${gpu.recommendedGpuLayers}');
 
-      // The plugin decides eligibility (SoC/driver blocklist, free RAM).
-      if (gpu.vulkanSupported && gpu.recommendedGpuLayers > 0) {
+      // recommendedGpuLayers is already 0 when Android's Vulkan check says
+      // no. iOS reports Metal the same way (layers > 0, vulkanSupported false).
+      final wantsGpu = gpuLayerOverride > 0 || gpu.recommendedGpuLayers > 0;
+      if (wantsGpu) {
         // On phones the GPU shares system RAM, and offloading copies the
         // weights into GPU buffers (CPU mode maps the file instead). If the
         // model + vision file won't fit in free RAM with that copy, Android's
@@ -126,11 +168,13 @@ class InferenceEngine {
             mmprojPath == null ? 0 : await _fileLength(mmprojPath);
         final needed = ((modelBytes + visionBytes) * 1.25).round();
         final free = gpu.freeRamBytes;
-        if (free > 0 && needed > free) {
+        if (gpuLayerOverride <= 0 && free > 0 && needed > free) {
           print('[Inference] Model needs ~${needed ~/ (1024 * 1024)}MB for GPU '
               'offload but only ${free ~/ (1024 * 1024)}MB is free — using CPU');
         } else {
-          gpuLayers = gpu.recommendedGpuLayers;
+          gpuLayers = gpuLayerOverride > 0
+              ? gpuLayerOverride
+              : gpu.recommendedGpuLayers;
           print(
               '[Inference] ✓ GPU offload: $gpuLayers layers on ${gpu.gpuName}');
         }
@@ -140,13 +184,19 @@ class InferenceEngine {
     }
 
     // ── Thread Tuning ──
+    // A saved override is the experiment. Automatic mode keeps the Tensor +
+    // Gemma single-thread workaround, which is the combination that corrupted
+    // logits; other models keep the tier default.
     int threads;
-    if (gpuLayers > 0) {
-      threads = deviceTier == 'ultra'
-          ? 4
-          : deviceTier == 'high'
-              ? 4
-              : 4;
+    final modelName = modelPath.toLowerCase();
+    if (threadOverride > 0) {
+      threads = threadOverride;
+    } else if (isTensorSoC && modelName.contains('gemma')) {
+      threads = 1;
+      print(
+          '[Inference] Tensor SoC + Gemma detected — forcing single-threaded inference');
+    } else if (gpuLayers > 0) {
+      threads = 4;
     } else {
       threads = deviceTier == 'ultra'
           ? 6
@@ -155,16 +205,6 @@ class InferenceEngine {
               : deviceTier == 'mid'
                   ? 4
                   : 3;
-    }
-
-    // Google Tensor SoC (Pixel 6/7/8) has known Q4_K_M dequant bugs
-    // that corrupt logits at >1 thread on Gemma models. Force single-threaded
-    // to eliminate KV cache races in the quantization dot-product path.
-    final modelName = modelPath.toLowerCase();
-    if (isTensorSoC && modelName.contains('gemma')) {
-      threads = 1;
-      print(
-          '[Inference] Tensor SoC + Gemma detected — forcing single-threaded inference');
     }
 
     // ── Load Progress ──
@@ -345,6 +385,7 @@ class InferenceEngine {
     String? audioPath,
     String source = 'chat',
     void Function(String token)? onToken,
+    void Function(DecodeStats stats)? onStats,
   }) async {
     if (_isLiteRt) {
       return _generateLiteRt(
@@ -369,6 +410,7 @@ class InferenceEngine {
       return 'GGUF audio input is not available in this build yet. Text files can be read when their content is attached, but audio needs a model/runtime path that supports audio input.';
     }
 
+    lastPerf = null;
     final completer = Completer<String>();
     final buffer = StringBuffer();
     bool completed = false;
@@ -449,7 +491,16 @@ class InferenceEngine {
           print('[Inference] Idle timeout — $tokenCount tokens');
           finish(buffer.toString());
         });
-        final clean = _sanitizeGemmaGarbage(token);
+        final stats = _decodeStatsIn(token);
+        final clean = _sanitizeGemmaGarbage(_textBeforePerf(token));
+        if (stats != null) {
+          lastPerf = stats;
+          onStats?.call(stats);
+          print('[Inference] prefill ${stats.prefillTokens} tok in '
+              '${(stats.prefillUs / 1000).toStringAsFixed(0)} ms, '
+              'decode ${stats.decodeTokens} tok in '
+              '${(stats.decodeUs / 1000).toStringAsFixed(0)} ms');
+        }
         if (clean.isEmpty) return;
         buffer.write(clean);
         tokenCount++;

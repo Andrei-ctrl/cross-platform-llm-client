@@ -68,6 +68,9 @@ public class LlamaFlutterAndroidPlugin: NSObject, FlutterPlugin, LlamaHostApi {
             return
         }
         isStopping = false
+        let pump = TokenPump(stopped: { [weak self] in self?.isStopping ?? true }) { [weak self] text in
+            self?.flutterApi?.onToken(token: text) { _ in }
+        }
         queue.async { [weak self] in
             guard let self = self else { return }
             do {
@@ -89,15 +92,12 @@ public class LlamaFlutterAndroidPlugin: NSObject, FlutterPlugin, LlamaHostApi {
                         mirostatEta: request.mirostatEta,
                         seed: request.seed ?? -1,
                         penalizeNewline: request.penalizeNewline
-                    ) { [weak self] token in
-                        guard let self = self, !self.isStopping else { return }
-                        DispatchQueue.main.async {
-                            self.flutterApi?.onToken(token: token) { _ in }
-                        }
+                    ) { token in
+                        pump.add(token)
                     }
                 }
-                if !self.isStopping {
-                    DispatchQueue.main.async {
+                pump.finish {
+                    if !self.isStopping {
                         self.flutterApi?.onDone() { _ in }
                         completion(.success(()))
                     }
@@ -216,5 +216,63 @@ public class LlamaFlutterAndroidPlugin: NSObject, FlutterPlugin, LlamaHostApi {
             recommendedGpuLayers: 99
         )
         completion(.success(info))
+    }
+}
+
+/// Coalesce token text so Flutter is not woken once per token.
+private final class TokenPump {
+    private let lock = NSLock()
+    private var pending = ""
+    private var scheduled = false
+    private var started = false
+    private let stopped: () -> Bool
+    private let emit: (String) -> Void
+
+    init(stopped: @escaping () -> Bool, emit: @escaping (String) -> Void) {
+        self.stopped = stopped
+        self.emit = emit
+    }
+
+    func add(_ token: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, !self.stopped() else { return }
+            self.lock.lock()
+            self.pending += token
+            let immediate = !self.started || token.hasPrefix("\u{0001}perf")
+            self.started = true
+            self.lock.unlock()
+            if immediate {
+                self.flush()
+                return
+            }
+            self.lock.lock()
+            let shouldSchedule = !self.scheduled
+            if shouldSchedule { self.scheduled = true }
+            self.lock.unlock()
+            if shouldSchedule {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                    self?.flush()
+                }
+            }
+        }
+    }
+
+    func flush() {
+        lock.lock()
+        scheduled = false
+        let text = pending
+        pending = ""
+        lock.unlock()
+        if !text.isEmpty && !stopped() {
+            emit(text)
+        }
+    }
+
+    func finish(_ after: @escaping () -> Void) {
+        // Strong capture: the caller drops its reference as soon as generate returns.
+        DispatchQueue.main.async {
+            self.flush()
+            after()
+        }
     }
 }
