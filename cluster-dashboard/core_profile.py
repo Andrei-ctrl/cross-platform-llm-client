@@ -197,7 +197,13 @@ def order_devices_by_endpoints(
     devices: Iterable[dict],
     endpoints: Iterable[str],
 ) -> list[dict]:
-    """Reorder devices to match the frozen endpoint list; one device per endpoint."""
+    """Reorder devices to follow the frozen endpoint order.
+
+    Within each endpoint the original enumeration order is preserved (a host
+    may expose multiple backends such as GPU then CPU). Deduplication uses the
+    persistent ``(endpoint, identity)`` pair, never a bare runtime ``id`` that
+    may repeat across endpoints or change after endpoint reordering.
+    """
     by_endpoint: dict[str, list[dict]] = {}
     for raw in devices:
         row = dict(raw)
@@ -207,17 +213,31 @@ def order_devices_by_endpoints(
         by_endpoint.setdefault(endpoint, []).append(row)
 
     ordered: list[dict] = []
-    seen_ids: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for endpoint in endpoints:
         key = normalize_endpoint(endpoint)
         for row in by_endpoint.get(key, []):
-            rid = str(row.get("id") or "")
-            if rid and rid in seen_ids:
+            explicit = str(
+                row.get("device_key")
+                or row.get("persistent_device_key")
+                or row.get("backend_id")
+                or ""
+            ).strip()
+            rid = str(row.get("id") or row.get("probe_id") or "").strip()
+            row_endpoint = key or normalize_endpoint(row.get("endpoint"))
+            identity = explicit or (
+                f"{row_endpoint}|{rid}" if row_endpoint and rid else (rid or row_endpoint)
+            )
+            if not identity:
+                identity = row_endpoint
+            dedupe_key = (row_endpoint, identity)
+            if dedupe_key in seen:
                 continue
-            if rid:
-                seen_ids.add(rid)
+            seen.add(dedupe_key)
             copy = dict(row)
-            copy["endpoint"] = key or str(row.get("endpoint") or "")
+            copy["endpoint"] = row_endpoint
+            if not copy.get("device_key"):
+                copy["device_key"] = identity
             ordered.append(copy)
     return ordered
 

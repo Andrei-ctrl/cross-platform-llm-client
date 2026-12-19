@@ -77,7 +77,10 @@ class CoreProfileTests(unittest.TestCase):
         )
         self.assertEqual(membership["profile"], "server-only")
         self.assertEqual(membership["endpoints"], ["192.168.1.14:50053"])
-        self.assertEqual(membership["device_ids"], ["RPC1"])
+        self.assertEqual(membership["device_ids"], ["RPC0"])
+        self.assertEqual(
+            membership["device_keys"], ["192.168.1.14:50053|RPC1"]
+        )
 
     def test_existing_core_profile_is_unchanged(self):
         profile = core_profile.get_core_profile(
@@ -194,8 +197,12 @@ class CoreProfileTests(unittest.TestCase):
             joint_ok=True,
         )
         self.assertEqual(membership["endpoints"], ["127.0.0.1:50052", "andruserver:50052"])
-        self.assertEqual(membership["device_ids"], ["RPC3", "RPC7"])
-        self.assertEqual(membership["device_csv"], "RPC3,RPC7")
+        self.assertEqual(membership["device_ids"], ["RPC0", "RPC1"])
+        self.assertEqual(
+            membership["device_keys"],
+            ["127.0.0.1:50052|RPC3", "andruserver:50052|RPC7"],
+        )
+        self.assertEqual(membership["device_csv"], "RPC0,RPC1")
         self.assertEqual(membership["rpc"], "127.0.0.1:50052,andruserver:50052")
 
         with mock.patch.object(distributed, "_server_binary", return_value=Path("llama-server.exe")):
@@ -211,7 +218,7 @@ class CoreProfileTests(unittest.TestCase):
         device_idx = cmd.index("--device")
         split_idx = cmd.index("--tensor-split")
         self.assertEqual(cmd[rpc_idx + 1], "127.0.0.1:50052,andruserver:50052")
-        self.assertEqual(cmd[device_idx + 1], "RPC3,RPC7")
+        self.assertEqual(cmd[device_idx + 1], "RPC0,RPC1")
         self.assertEqual(cmd[split_idx + 1], "1,1")
 
     def test_reject_missing_and_duplicate_ids(self):
@@ -337,7 +344,7 @@ class DistributedCommandTests(unittest.TestCase):
             with mock.patch.object(distributed, "llama_debug_verbose_args", return_value=[]):
                 cmd = distributed.build_server_command(
                     Path("m.gguf"),
-                    "ignored:1,ignored:2",
+                    "127.0.0.1:50052,andruserver:50052",
                     2048,
                     "2,1",
                     devices=devices,
@@ -345,10 +352,25 @@ class DistributedCommandTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--rpc") + 1], "127.0.0.1:50052,andruserver:50052")
         self.assertEqual(cmd[cmd.index("--device") + 1], "RPC0,RPC1")
 
-    def test_real_launch_can_renumber_selected_subset(self):
-        devices = [
-            _dev("andruserver:50052", "RPC2"),
-            _dev("andruserver:50052", "RPC3"),
+    def test_real_launch_resolves_subset_from_complete_enumeration(self):
+        enumeration = [
+            _dev(
+                "andruserver:50052",
+                "RPC0",
+                device_key="andruserver:50052|RPC0",
+            ),
+            _dev(
+                "andruserver:50052",
+                "RPC1",
+                device_key="andruserver:50052|RPC1",
+            ),
+        ]
+        selected = [
+            _dev(
+                "andruserver:50052",
+                "RPC1",
+                device_key="andruserver:50052|RPC1",
+            )
         ]
         with mock.patch.object(distributed, "_server_binary", return_value=Path("llama-server.exe")):
             with mock.patch.object(distributed, "llama_debug_verbose_args", return_value=[]):
@@ -356,12 +378,12 @@ class DistributedCommandTests(unittest.TestCase):
                     Path("m.gguf"),
                     "andruserver:50052",
                     2048,
-                    "1,106",
-                    devices=devices,
-                    renumber_devices=True,
+                    "1",
+                    devices=selected,
+                    device_enumeration=enumeration,
                 )
         self.assertEqual(cmd[cmd.index("--rpc") + 1], "andruserver:50052")
-        self.assertEqual(cmd[cmd.index("--device") + 1], "RPC0,RPC1")
+        self.assertEqual(cmd[cmd.index("--device") + 1], "RPC1")
 
 
 if __name__ == "__main__":

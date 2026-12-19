@@ -1407,20 +1407,73 @@ def validate_device_ids(devices: list[dict]) -> list[str]:
     return ids
 
 
-def offload_device_csv(rpc: str, devices: list[dict] | None) -> str | None:
-    """Build --device from known ordered RPC ids only.
+def _parse_rpc_endpoints(rpc: str) -> tuple[str, ...]:
+    raw = str(rpc or "").strip()
+    if not raw:
+        raise _launch_plan.PlanValidationError("ordered --rpc endpoint list is required")
+    parts = [part.strip() for part in raw.split(",") if part.strip()]
+    if not parts:
+        raise _launch_plan.PlanValidationError("ordered --rpc endpoint list is required")
+    endpoints: list[str] = []
+    for part in parts:
+        normalized = normalize_endpoint(part)
+        if not normalized or not _launch_plan.valid_endpoint(normalized):
+            raise _launch_plan.PlanValidationError(f"invalid RPC endpoint {part!r}")
+        if normalized in endpoints:
+            raise _launch_plan.PlanValidationError(
+                f"duplicate RPC endpoint {normalized!r}"
+            )
+        endpoints.append(normalized)
+    return tuple(endpoints)
 
-    Never invents RPC0..RPC3 placeholders. When identities are unknown, omit
-    --device rather than guessing a four-slot mapping.
+
+def offload_device_csv(
+    rpc: str,
+    devices: list[dict] | None,
+    *,
+    device_enumeration: list[dict] | None = None,
+    selected_device_keys: Iterable[str] | None = None,
+) -> str | None:
+    """Build --device from strictly resolved global runtime RPC ids.
+
+    ``rpc`` is the exact ordered endpoint list emitted in argv. ``devices`` are
+    the selected ordered slots; ``device_enumeration`` is the complete
+    enumeration of every device exposed by those endpoints (including omitted
+    devices). If no explicit enumeration is supplied the provided devices are
+    the complete enumeration. Never invents local RPC0.. placeholders.
     """
-    del rpc  # rpc order is applied by the caller via the same snapshot
     if not devices:
         return None
-    ids = validate_device_ids(devices)
-    rpc_ids = [rid for rid in ids if rid.upper().startswith("RPC")]
-    if not rpc_ids:
-        return None
-    return ",".join(rpc_ids)
+    endpoints = _parse_rpc_endpoints(rpc)
+    selected_rows = [dict(row) for row in devices if isinstance(row, Mapping)]
+    if device_enumeration is not None:
+        enumeration_rows = [dict(row) for row in device_enumeration if isinstance(row, Mapping)]
+        if selected_device_keys is not None:
+            keys = {str(key).strip() for key in selected_device_keys if str(key).strip()}
+            selected_rows = []
+            for row in enumeration_rows:
+                endpoint = _launch_plan.device_row_endpoint(row)
+                try:
+                    key = _launch_plan.persistent_device_key(row, endpoint)
+                except _launch_plan.PlanValidationError:
+                    key = ""
+                if key in keys:
+                    selected_rows.append(dict(row))
+    else:
+        enumeration_rows = [dict(row) for row in (devices or []) if isinstance(row, Mapping)]
+        if selected_device_keys is not None:
+            keys = {str(key).strip() for key in selected_device_keys if str(key).strip()}
+            def _matches(row: Mapping) -> bool:
+                endpoint = _launch_plan.device_row_endpoint(row)
+                try:
+                    return _launch_plan.persistent_device_key(row, endpoint) in keys
+                except _launch_plan.PlanValidationError:
+                    return False
+            selected_rows = [dict(row) for row in enumeration_rows if _matches(row)]
+    resolution = _launch_plan.resolve_rpc_device_ids(
+        selected_rows, enumeration_rows, endpoints
+    )
+    return ",".join(resolution.runtime_device_ids)
 
 
 def runtime_flags_fingerprint(ctx: int) -> dict[str, Any]:
@@ -1499,24 +1552,64 @@ def freeze_launch_membership(
     if not ordered:
         raise RuntimeError("No RPC devices in the frozen launch membership.")
 
-    device_ids = validate_device_ids(ordered)
+    normalized_rows: list[dict[str, Any]] = []
     launch_endpoints: list[str] = []
     seen_endpoints: set[str] = set()
-    for device in ordered:
+    for raw_device in ordered:
+        device = dict(raw_device)
         endpoint = normalize_endpoint(str(device.get("endpoint") or "")) or str(
             device.get("endpoint") or ""
         )
-        if endpoint and endpoint not in seen_endpoints:
+        if not endpoint:
+            raise RuntimeError("Frozen launch device is missing an endpoint.")
+        device["endpoint"] = endpoint
+        persistent = _persistent_device_id(device, endpoint)
+        if not persistent:
+            raise RuntimeError("Frozen launch device is missing a persistent device key.")
+        device["device_key"] = persistent
+        if not device.get("probe_id"):
+            original_id = str(device.get("id") or "").strip()
+            if original_id:
+                device["probe_id"] = original_id
+        normalized_rows.append(device)
+        if endpoint not in seen_endpoints:
             seen_endpoints.add(endpoint)
             launch_endpoints.append(endpoint)
-    rpc = ",".join(launch_endpoints)
-    device_csv = offload_device_csv(rpc, ordered)
+    _validate_launch_device_ids(normalized_rows, require_ids=False)
+    resolution = _launch_plan.resolve_rpc_device_ids(
+        normalized_rows,
+        normalized_rows,
+        launch_endpoints,
+    )
+    resolved_devices: list[dict[str, Any]] = []
+    for index, (row, resolved) in enumerate(zip(normalized_rows, resolution.devices)):
+        item = dict(row)
+        item["device_key"] = str(resolved["device_key"])
+        item["runtime_device_id"] = str(resolved["runtime_device_id"])
+        item["placement_index"] = index
+        item["id"] = str(resolved["runtime_device_id"])
+        resolved_devices.append(item)
+    launch_rpc = ",".join(resolution.included_endpoints)
+    device_csv = ",".join(resolution.runtime_device_ids)
     return {
         "profile": profile_name,
-        "endpoints": list(launch_endpoints),
-        "device_ids": device_ids,
-        "devices": ordered,
-        "rpc": rpc,
+        "endpoints": list(resolution.included_endpoints),
+        "device_ids": list(resolution.runtime_device_ids),
+        "runtime_device_ids": list(resolution.runtime_device_ids),
+        "device_keys": list(resolution.device_keys),
+        "persistent_device_keys": list(resolution.device_keys),
+        "placement_indices": list(resolution.placement_indices),
+        "devices": resolved_devices,
+        "mapping": [
+            {
+                "device_key": str(row["device_key"]),
+                "runtime_device_id": str(row["runtime_device_id"]),
+                "endpoint": str(row["endpoint"]),
+                "placement_index": int(row["placement_index"]),
+            }
+            for row in resolved_devices
+        ],
+        "rpc": launch_rpc,
         "device_csv": device_csv,
     }
 
@@ -1524,10 +1617,44 @@ def freeze_launch_membership(
 def actual_placement_fingerprint(actual: dict | None) -> dict[str, Any] | None:
     if not actual:
         return None
-    devices = actual.get("devices") or []
+    devices = [d for d in (actual.get("devices") or []) if isinstance(d, Mapping)]
+    runtime_ids = [
+        str(d.get("runtime_device_id") or d.get("id") or "") for d in devices
+    ]
+    device_keys = [
+        str(d.get("device_key") or d.get("backend_id") or "") for d in devices
+    ]
+    placement_indices: list[int | None] = []
+    for index, device in enumerate(devices):
+        raw_index = device.get("placement_index")
+        try:
+            placement_indices.append(
+                int(raw_index) if raw_index is not None else index
+            )
+        except (TypeError, ValueError):
+            placement_indices.append(None)
+    endpoints: list[str] = []
+    for device in devices:
+        endpoint = normalize_endpoint(str(device.get("endpoint") or ""))
+        if endpoint and endpoint not in endpoints:
+            endpoints.append(endpoint)
     return {
         "tensor_split": (actual.get("tensor_split") or "").replace(" ", ""),
-        "device_ids": [str(d.get("id") or "") for d in devices],
+        "device_ids": runtime_ids,
+        "runtime_device_ids": runtime_ids,
+        "device_keys": device_keys,
+        "placement_indices": placement_indices,
+        "rpc_endpoints": list(actual.get("rpc_endpoints") or endpoints),
+        "devices": [
+            {
+                "placement_index": placement_indices[index] if index < len(placement_indices) else index,
+                "device_key": device_keys[index] if index < len(device_keys) else "",
+                "runtime_device_id": runtime_ids[index] if index < len(runtime_ids) else "",
+                "endpoint": normalize_endpoint(str(device.get("endpoint") or "")),
+                "layers": _device_layer_count(dict(device)),
+            }
+            for index, device in enumerate(devices)
+        ],
         "layers": [_device_layer_count(d) for d in devices],
     }
 
@@ -1549,6 +1676,7 @@ def reuse_fingerprint(
         "profile": membership.get("profile") or CORE_PROFILE_NAME,
         "endpoints": list(membership.get("endpoints") or []),
         "device_ids": list(membership.get("device_ids") or []),
+        "device_keys": list(membership.get("device_keys") or []),
         "tensor_split": (tensor_split or "").replace(" ", ""),
         "runtime_flags": runtime_flags_fingerprint(ctx),
         "actual_placement": actual_placement_fingerprint(actual),
@@ -1571,6 +1699,7 @@ def model_reuse_compatible(
         "profile",
         "endpoints",
         "device_ids",
+        "device_keys",
         "tensor_split",
         "runtime_flags",
     )
@@ -1637,21 +1766,55 @@ def _launch_endpoint(device: dict) -> str:
 
 
 def _persistent_device_id(device: dict, endpoint: str) -> str:
-    """Stable backend identity for a launch slot, before local RPC renumbering."""
-    for key in ("backend_id", "device_key"):
-        value = str(device.get(key) or "").strip()
-        if value:
-            return value
-    device_id = str(device.get("id") or "").strip()
-    if endpoint and device_id:
-        return f"{endpoint}|{device_id}"
-    return device_id or endpoint
+    """Stable persistent device key; never derived from placement index."""
+    normalized = normalize_endpoint(endpoint) or str(endpoint or "").strip()
+    key = _launch_plan.persistent_device_key(device, normalized)
+    if not key:
+        raise _launch_plan.PlanValidationError(
+            "RPC device is missing a persistent device key"
+        )
+    if "|" in key:
+        prefix = key.split("|", 1)[0]
+        prefix_normalized = normalize_endpoint(prefix)
+        if (
+            prefix_normalized
+            and _launch_plan.valid_endpoint(prefix_normalized)
+            and normalized
+            and prefix_normalized != normalized
+        ):
+            raise _launch_plan.PlanValidationError(
+                f"conflicting persistent device key {key!r} for endpoint {normalized!r}"
+            )
+    runtime_id = str(
+        device.get("runtime_device_id") or device.get("runtime_id") or ""
+    ).strip()
+    plain_id = str(device.get("id") or "").strip()
+    if runtime_id and plain_id and runtime_id.upper() != plain_id.upper():
+        raise _launch_plan.PlanValidationError(
+            f"conflicting runtime device ids {plain_id!r} and {runtime_id!r}"
+        )
+    return key
 
 
 def _validate_launch_device_ids(devices: list[dict], *, require_ids: bool) -> None:
-    """Reject missing (when required) or ambiguous device ids before spawning."""
-    seen: dict[str, str] = {}
+    """Reject missing, duplicate or conflicting launch device identities."""
+    seen_keys: dict[str, str] = {}
+    seen_ids: dict[str, str] = {}
     for index, device in enumerate(devices):
+        endpoint = normalize_endpoint(
+            str(device.get("endpoint") or device.get("address") or "")
+        ) or str(device.get("endpoint") or "").strip()
+        raw_key = _launch_plan.persistent_device_key(device, endpoint)
+        if raw_key and raw_key in seen_keys:
+            raise _launch_plan.PlanValidationError(
+                f"duplicate persistent device key {raw_key!r} across launch slots"
+            )
+        key = _persistent_device_id(device, endpoint)
+        if key in seen_keys:
+            raise _launch_plan.PlanValidationError(
+                f"duplicate persistent device key {key!r} across launch slots"
+            )
+        seen_keys[key] = str(index)
         rid = str(device.get("id") or "").strip()
         if not rid:
             if require_ids:
@@ -1659,10 +1822,12 @@ def _validate_launch_device_ids(devices: list[dict], *, require_ids: bool) -> No
                     f"RPC device at index {index} is missing an id."
                 )
             continue
-        key = rid.upper()
-        if key in seen:
-            raise _launch_plan.PlanValidationError(f"Duplicate RPC device id {rid!r}.")
-        seen[key] = rid
+        normalized_id = rid.upper()
+        if normalized_id in seen_ids:
+            raise _launch_plan.PlanValidationError(
+                f"Duplicate RPC device id {rid!r}."
+            )
+        seen_ids[normalized_id] = str(index)
 
 
 def _placement_candidate_rows(placement: dict | None) -> list[dict]:
@@ -1688,80 +1853,196 @@ def _merge_device_rows_with_placement(
 
     The selected device order is authoritative. Placement rows only supply
     missing fields (layers/split/memory evidence) and are never allowed to
-    reorder the launch.
+    reorder the launch or overwrite persistent identities. Conflicting
+    id/key/endpoint mappings fail closed.
     """
     placement_rows = _placement_candidate_rows(placement)
     if not placement_rows:
-        return [dict(device) for device in devices]
-    by_id_endpoint: dict[tuple[str, str], dict] = {}
-    by_id: dict[str, list[dict]] = {}
-    by_backend: dict[str, list[dict]] = {}
+        merged: list[dict] = []
+        for device in devices:
+            row = dict(device)
+            endpoint = _launch_endpoint(row)
+            key = _persistent_device_id(row, endpoint)
+            row["device_key"] = key
+            merged.append(row)
+        return merged
+    by_key: dict[str, list[dict]] = {}
     by_endpoint: dict[str, list[dict]] = {}
-    for row in placement_rows:
+    by_id_endpoint: dict[tuple[str, str], list[dict]] = {}
+    by_id_no_endpoint: dict[str, list[dict]] = {}
+    for index, row in enumerate(placement_rows):
         endpoint = _launch_endpoint(row)
-        rid = str(row.get("id") or "").strip()
-        if rid:
-            by_id_endpoint[(endpoint, rid.casefold())] = row
-            by_id.setdefault(rid.casefold(), []).append(row)
-        for key in ("backend_id", "device_key"):
-            value = str(row.get(key) or "").strip()
-            if value:
-                by_backend.setdefault(value, []).append(row)
-        by_endpoint.setdefault(endpoint, []).append(row)
+        rid = str(row.get("id") or "").strip().casefold()
+        if endpoint:
+            if rid:
+                by_id_endpoint.setdefault((endpoint, rid), []).append(row)
+            try:
+                key = _persistent_device_id(row, endpoint)
+            except _launch_plan.PlanValidationError:
+                raise
+            if key:
+                by_key.setdefault(key, []).append(row)
+            by_endpoint.setdefault(endpoint, []).append(row)
+        else:
+            if rid:
+                by_id_no_endpoint.setdefault(rid, []).append(row)
+            else:
+                raise _launch_plan.PlanValidationError(
+                    f"placement row {index} is missing both endpoint and id"
+                )
 
     merged: list[dict] = []
     for device in devices:
-        row = dict(device)
-        endpoint = _launch_endpoint(row)
-        rid = str(row.get("id") or "").strip().casefold()
+        base = dict(device)
+        endpoint = _launch_endpoint(base)
+        if not endpoint:
+            raise _launch_plan.PlanValidationError(
+                "launch device row is missing an endpoint"
+            )
+        key = _persistent_device_id(base, endpoint)
         match: dict | None = None
-        if rid:
-            match = by_id_endpoint.get((endpoint, rid))
-            if match is None:
-                candidates = by_id.get(rid) or []
-                compatible = [
-                    candidate
-                    for candidate in candidates
-                    if not endpoint
-                    or not _launch_endpoint(candidate)
-                    or _launch_endpoint(candidate) == endpoint
-                ]
-                if candidates and not compatible:
+        candidates = by_key.get(key) or []
+        if len(candidates) > 1:
+            raise _launch_plan.PlanValidationError(
+                f"ambiguous placement rows for persistent device key {key!r}"
+            )
+        if len(candidates) == 1:
+            candidate = candidates[0]
+            candidate_endpoint = _launch_endpoint(candidate)
+            if candidate_endpoint and candidate_endpoint != endpoint:
+                raise _launch_plan.PlanValidationError(
+                    f"endpoint mismatch for persistent device key {key!r}: "
+                    f"{endpoint!r} vs {candidate_endpoint!r}"
+                )
+            match = candidate
+        rid = str(base.get("id") or "").strip().casefold()
+        if match is None and rid:
+            endpoint_candidates = by_id_endpoint.get((endpoint, rid)) or []
+            if len(endpoint_candidates) > 1:
+                raise _launch_plan.PlanValidationError(
+                    f"ambiguous placement rows for device id {rid!r} at {endpoint!r}"
+                )
+            if len(endpoint_candidates) == 1:
+                candidate = endpoint_candidates[0]
+                candidate_key = _persistent_device_id(candidate, endpoint)
+                if candidate_key != key:
                     raise _launch_plan.PlanValidationError(
-                        f"device id {rid!r} endpoint {endpoint!r} conflicts with "
-                        "the placement endpoint mapping"
+                        f"conflicting id/key mapping for device id {rid!r}: "
+                        f"{candidate_key!r} vs {key!r}"
                     )
-                if len(compatible) == 1:
-                    match = compatible[0]
+                match = candidate
+        if match is None and rid:
+            no_endpoint = by_id_no_endpoint.get(rid) or []
+            if len(no_endpoint) > 1:
+                raise _launch_plan.PlanValidationError(
+                    f"ambiguous placement rows for device id {rid!r}"
+                )
+            if len(no_endpoint) == 1:
+                candidate = no_endpoint[0]
+                candidate_key = _persistent_device_id(candidate, endpoint)
+                if candidate_key != key:
+                    raise _launch_plan.PlanValidationError(
+                        f"conflicting id/key mapping for device id {rid!r}: "
+                        f"{candidate_key!r} vs {key!r}"
+                    )
+                match = candidate
         if match is None:
-            for key in ("backend_id", "device_key"):
-                value = str(row.get(key) or "").strip()
-                if not value:
-                    continue
-                candidates = by_backend.get(value) or []
-                if len(candidates) == 1:
-                    match = candidates[0]
-                    break
-                if len(candidates) > 1:
-                    for candidate in candidates:
-                        if _launch_endpoint(candidate) == endpoint:
-                            match = candidate
-                            break
-                    if match is not None:
-                        break
-        if match is None:
-            candidates = by_endpoint.get(endpoint) or []
-            if len(candidates) == 1:
-                match = candidates[0]
+            endpoint_candidates = by_endpoint.get(endpoint) or []
+            if len(endpoint_candidates) == 1:
+                candidate = endpoint_candidates[0]
+                candidate_key = _persistent_device_id(candidate, endpoint)
+                if candidate_key == key:
+                    match = candidate
+                elif any(
+                    str(candidate.get(field) or "").strip()
+                    for field in ("id", "backend_id", "device_key")
+                ):
+                    raise _launch_plan.PlanValidationError(
+                        f"conflicting mapping for endpoint {endpoint!r}: "
+                        f"{candidate_key!r} vs {key!r}"
+                    )
         if match is not None:
+            match_endpoint = _launch_endpoint(match)
+            if match_endpoint and match_endpoint != endpoint:
+                raise _launch_plan.PlanValidationError(
+                    f"endpoint mismatch for persistent device key {key!r}: "
+                    f"{endpoint!r} vs {match_endpoint!r}"
+                )
+            match_key = _persistent_device_id(match, endpoint)
+            if match_key != key:
+                raise _launch_plan.PlanValidationError(
+                    f"conflicting persistent device key mapping: {match_key!r} vs {key!r}"
+                )
+            base_runtime = str(
+                base.get("runtime_device_id") or base.get("runtime_id") or ""
+            ).strip()
+            match_runtime = str(
+                match.get("runtime_device_id") or match.get("runtime_id") or ""
+            ).strip()
+            if base_runtime and match_runtime and base_runtime.upper() != match_runtime.upper():
+                raise _launch_plan.PlanValidationError(
+                    f"conflicting runtime device ids for persistent key {key!r}: "
+                    f"{match_runtime!r} vs {base_runtime!r}"
+                )
             combined = dict(match)
-            combined.update(row)
-            if not _launch_endpoint(combined) and _launch_endpoint(match):
-                combined["endpoint"] = match.get("endpoint")
+            combined.update(base)
+            combined["endpoint"] = endpoint
+            combined["device_key"] = key
+            if combined.get("backend_id") and str(combined.get("backend_id")).strip() != key:
+                raise _launch_plan.PlanValidationError(
+                    f"conflicting backend_id {combined.get('backend_id')!r} for key {key!r}"
+                )
             merged.append(combined)
         else:
-            merged.append(row)
+            base["endpoint"] = endpoint
+            base["device_key"] = key
+            merged.append(base)
     return merged
+
+
+def _normalize_enumeration_rows(
+    rows: Iterable[Mapping[str, Any] | _launch_plan.PlacementObservation],
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for raw in rows or ():
+        if isinstance(raw, _launch_plan.PlacementObservation):
+            row = dict(raw.metadata or {})
+            row.update(
+                {
+                    "endpoint": normalize_endpoint(raw.endpoint),
+                    "endpoint_id": raw.endpoint_id,
+                    "backend_id": raw.backend_id,
+                    "device_key": raw.backend_id,
+                    "kind": raw.kind,
+                    "transport": raw.transport,
+                    "free_mib": raw.free_mib,
+                    "total_mib": raw.total_mib,
+                    "usable_mib": raw.usable_mib,
+                }
+            )
+            probe_id = (
+                (raw.metadata or {}).get("probe_id")
+                or (raw.metadata or {}).get("rpc_id")
+                or (raw.metadata or {}).get("id")
+            )
+            if probe_id:
+                row["probe_id"] = str(probe_id)
+                row["id"] = str(probe_id)
+        elif isinstance(raw, Mapping):
+            row = dict(raw)
+        else:
+            continue
+        endpoint = _launch_endpoint(row)
+        if not endpoint:
+            raise _launch_plan.PlanValidationError(
+                "complete device enumeration row is missing an endpoint"
+            )
+        key = _persistent_device_id(row, endpoint)
+        row["endpoint"] = endpoint
+        row["device_key"] = key
+        row["backend_id"] = key
+        normalized.append(row)
+    return normalized
 
 
 def _prepare_launch_plan_rows(
@@ -1774,8 +2055,11 @@ def _prepare_launch_plan_rows(
     schedule_mode: str = "fastest",
     model_id: str = "",
     quant: str | None = None,
+    device_enumeration: Iterable[Mapping[str, Any]] | None = None,
+    rpc_endpoints: Iterable[str] | None = None,
 ) -> tuple[_launch_plan.PlacementPlan, str, list[str], list[dict]]:
     """Adapt ordered launch devices into one validated frozen placement plan."""
+    _validate_launch_device_ids([dict(device) for device in devices], require_ids=False)
     merged_rows = _merge_device_rows_with_placement(devices, placement)
     split_text = str(tensor_split or "").strip()
     adapter_rows = [dict(row) for row in merged_rows]
@@ -1803,17 +2087,47 @@ def _prepare_launch_plan_rows(
     persistent_ids: list[str] = []
     for index, row in enumerate(adapter_rows):
         endpoint = _launch_endpoint(row)
+        if not endpoint:
+            raise _launch_plan.PlanValidationError(
+                f"RPC device at index {index} is missing an endpoint."
+            )
         persistent = _persistent_device_id(row, endpoint)
         if not persistent:
             raise _launch_plan.PlanValidationError(
                 f"RPC device at index {index} is missing a persistent backend id."
             )
         plan_row = dict(row)
-        if endpoint:
-            plan_row["endpoint"] = endpoint
+        plan_row["endpoint"] = endpoint
         plan_row["backend_id"] = persistent
+        plan_row["device_key"] = persistent
         persistent_ids.append(persistent)
         adapter_rows[index] = plan_row
+
+    explicit_enumeration = device_enumeration
+    if explicit_enumeration is None and isinstance(placement, Mapping):
+        explicit_enumeration = (
+            placement.get("device_enumeration")
+            or placement.get("rpc_enumeration")
+            or placement.get("enumerated_devices")
+        )
+    if explicit_enumeration is None:
+        enumeration_rows = [dict(row) for row in adapter_rows]
+    else:
+        enumeration_rows = _normalize_enumeration_rows(explicit_enumeration)
+
+    included_endpoints = rpc_endpoints
+    if included_endpoints is None and isinstance(placement, Mapping):
+        included_endpoints = (
+            placement.get("rpc_endpoints")
+            or placement.get("included_endpoints")
+        )
+    if included_endpoints is None:
+        included_list: list[str] = []
+        for row in adapter_rows:
+            endpoint = _launch_endpoint(row)
+            if endpoint and endpoint not in included_list:
+                included_list.append(endpoint)
+        included_endpoints = included_list
 
     adapter_placement: dict[str, Any] = {
         "ok": True,
@@ -1852,7 +2166,12 @@ def _prepare_launch_plan_rows(
             _launch_plan.POLICY_ALLOW_MISSING_MEMORY_EVIDENCE: True,
         },
     )
-    plan = _launch_plan.placement_plan_from_dict(adapter_placement, request)
+    plan = _launch_plan.placement_plan_from_dict(
+        adapter_placement,
+        request,
+        device_enumeration=enumeration_rows,
+        rpc_endpoints=included_endpoints,
+    )
     return plan, split_text, persistent_ids, adapter_rows
 
 
@@ -1948,14 +2267,17 @@ def build_server_command(
     *,
     renumber_devices: bool = False,
     preserve_rpc: bool = False,
+    device_enumeration: list[dict] | None = None,
+    selected_device_keys: Iterable[str] | None = None,
 ) -> list[str]:
     """Build llama-server argv from one ordered device snapshot.
 
-    ``rpc``, ``--device``, and ``--tensor-split`` all derive from the same
-    frozen placement plan (no independent reordering).  Legacy modes keep
-    their historical argv shape: ``renumber_devices`` maps the selected subset
-    to local RPC0.. slots, while the default preserves snapshot device ids.
+    ``rpc`` is the exact ordered endpoint list emitted in argv. Runtime
+    ``--device`` ids come from the strict complete-enumeration resolver against
+    that endpoint list; selected subsets never get fabricated local RPC0..
+    ids. ``renumber_devices`` is retained only as a compatibility keyword.
     """
+    del renumber_devices, preserve_rpc
     exe = _server_binary()
     ordered = [dict(device) for device in (devices or [])]
     debug_args = list(llama_debug_verbose_args())
@@ -1972,7 +2294,19 @@ def build_server_command(
             runtime_args,
         )
 
-    _validate_launch_device_ids(ordered, require_ids=not renumber_devices)
+    _validate_launch_device_ids(ordered, require_ids=False)
+    endpoints = _parse_rpc_endpoints(rpc)
+    if device_enumeration is not None:
+        enumeration_rows = [dict(row) for row in device_enumeration if isinstance(row, Mapping)]
+        if selected_device_keys is not None:
+            keys = {str(key).strip() for key in selected_device_keys if str(key).strip()}
+            ordered = [
+                row
+                for row in enumeration_rows
+                if _persistent_device_id(row, _launch_endpoint(row)) in keys
+            ]
+    else:
+        enumeration_rows = [dict(row) for row in ordered]
     plan, _split_text, _persistent_ids, _adapter_rows = _prepare_launch_plan_rows(
         ordered,
         ctx=ctx,
@@ -1982,6 +2316,8 @@ def build_server_command(
         schedule_mode="fastest",
         model_id="",
         quant=None,
+        device_enumeration=enumeration_rows,
+        rpc_endpoints=endpoints,
     )
     argv, _command_plan = _compile_launch_plan_command(
         plan,
@@ -1990,13 +2326,6 @@ def build_server_command(
         ctx=ctx,
         extra_args=[*debug_args, *runtime_args],
     )
-    if preserve_rpc:
-        _set_argv_flag(argv, "--rpc", rpc)
-    if not renumber_devices:
-        # Preserve the historical global device-id CSV for non-renumbered
-        # launches; the plan still validated ordering, endpoints and splits.
-        device_csv = offload_device_csv(rpc, ordered or None)
-        _set_argv_flag(argv, "--device", device_csv)
     if not str(tensor_split or "").strip():
         _set_argv_flag(argv, "--tensor-split", None)
     return argv
@@ -2103,7 +2432,8 @@ def refresh_actual_allocation() -> dict | None:
     global _actual_allocation
     with _lock:
         lines = list(_allocation_lines) + list(_log_lines)
-    parsed = parse_actual_allocation(lines)
+        placement = dict(_placement) if isinstance(_placement, dict) else None
+    parsed = parse_actual_allocation(lines, placement=placement)
     with _lock:
         current = _actual_allocation
         if parsed is not None:
@@ -2119,10 +2449,15 @@ def refresh_actual_allocation() -> dict | None:
 def runtime_process_allocation(pid: int | None, predicted: dict | None) -> dict | None:
     """Read the live coordinator command line as runtime placement evidence.
 
-    Some llama.cpp builds do not print per-layer allocation lines. The live
-    process command line still provides auditable evidence of the device list
-    and tensor split actually accepted by the running coordinator. It is only
-    promoted when both values match the scheduler prediction.
+    The command line is only promoted when every generated flag (--rpc,
+    --device, --tensor-split) agrees with the strict complete-enumeration
+    resolution of the predicted persistent device slots. Model/KV/compute
+    buffer log lines use per-endpoint LOCAL RPC indices and are mapped through
+    the complete enumeration (endpoint + local index -> global runtime id ->
+    persistent device key). Tensor-split weights are retained only as planned
+    configuration and never copied into observed layer counts. Exact layer
+    placement is recorded only when explicit runtime layer-assignment lines are
+    present for every selected device.
     """
     if not isinstance(pid, int) or pid <= 0 or not isinstance(predicted, dict):
         return None
@@ -2145,77 +2480,205 @@ def runtime_process_allocation(pid: int | None, predicted: dict | None) -> dict 
             command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None
+    rpc_match = re.search(r"(?:^|\s)--rpc\s+([^\s]+)", command)
     device_match = re.search(r"(?:^|\s)--device\s+([^\s]+)", command)
     split_match = re.search(r"(?:^|\s)--tensor-split\s+([^\s]+)", command)
-    if not device_match or not split_match:
+    if not rpc_match or not device_match or not split_match:
+        return None
+    try:
+        rpc_endpoints = _parse_rpc_endpoints(rpc_match.group(1))
+    except _launch_plan.PlanValidationError:
         return None
     device_ids = [item.strip() for item in device_match.group(1).split(",") if item.strip()]
     split_values = [item.strip() for item in split_match.group(1).split(",") if item.strip()]
     if not device_ids or len(device_ids) != len(split_values):
         return None
     try:
-        layers = [int(float(value)) for value in split_values]
+        planned_parts = [
+            _placement_evidence._coerce_split_part(value) for value in split_values
+        ]
     except ValueError:
         return None
-    predicted_ids = [
-        str(row.get("id") or "").strip()
-        for row in (predicted.get("predicted_devices") or predicted.get("devices") or [])
-        if isinstance(row, dict)
+    raw_predicted_devices = (
+        predicted.get("predicted_devices") or predicted.get("devices") or []
+    )
+    predicted_devices = [
+        dict(row) for row in raw_predicted_devices if isinstance(row, Mapping)
     ]
+    if not predicted_devices:
+        return None
+    raw_enumeration = (
+        predicted.get("device_enumeration")
+        or predicted.get("rpc_enumeration")
+        or predicted.get("enumerated_devices")
+    )
+    if not raw_enumeration:
+        return None
+    enumeration_rows = [
+        dict(row) for row in raw_enumeration if isinstance(row, Mapping)
+    ]
+    predicted_rpc = predicted.get("rpc_endpoints") or predicted.get("included_endpoints")
+    if isinstance(predicted_rpc, str):
+        predicted_rpc_values = [
+            normalize_endpoint(part.strip())
+            for part in predicted_rpc.split(",")
+            if part.strip()
+        ]
+    elif isinstance(predicted_rpc, Iterable):
+        predicted_rpc_values = [
+            normalize_endpoint(str(item))
+            for item in predicted_rpc
+            if str(item).strip()
+        ]
+    else:
+        predicted_rpc_values = []
+    if predicted_rpc_values and tuple(predicted_rpc_values) != rpc_endpoints:
+        return None
+    try:
+        resolution = _launch_plan.resolve_rpc_device_ids(
+            predicted_devices, enumeration_rows, rpc_endpoints
+        )
+    except _launch_plan.PlanValidationError:
+        return None
+    predicted_runtime = predicted.get("runtime_device_ids")
+    if isinstance(predicted_runtime, (list, tuple)) and predicted_runtime:
+        if tuple(str(item) for item in predicted_runtime) != resolution.runtime_device_ids:
+            return None
+    for pred_row, resolved in zip(predicted_devices, resolution.devices):
+        declared = str(pred_row.get("runtime_device_id") or "").strip()
+        if declared and declared != str(resolved["runtime_device_id"]):
+            return None
     predicted_split = str(predicted.get("tensor_split") or "").replace(" ", "")
     observed_split = ",".join(str(value) for value in split_values)
-    if predicted_ids != device_ids or predicted_split != observed_split:
+    if tuple(device_ids) != resolution.runtime_device_ids:
         return None
+    if predicted_split != observed_split:
+        if not _placement_evidence._splits_equivalent(
+            predicted_split, observed_split
+        ):
+            return None
+
     with _lock:
         log_lines = list(_allocation_lines) + list(_log_lines)
+
+    # Explicit layer observations (if any) come only from runtime layer log
+    # lines, never from --tensor-split weights or buffer sizes.
+    layer_rows_by_key: dict[str, dict[str, Any]] = {}
+    parsed_layers = _placement_evidence.parse_actual_allocation(
+        log_lines, placement=predicted
+    )
+    if isinstance(parsed_layers, dict):
+        for row in parsed_layers.get("devices") or []:
+            if not isinstance(row, Mapping):
+                continue
+            key = str(row.get("device_key") or "").strip()
+            if key:
+                layer_rows_by_key[key] = dict(row)
+
     buffer_re = re.compile(
-        r"(?:load_tensors|llama_kv_cache|sched_reserve):\s+(RPC\d+)\[([^]]+)\]\s+"
-        r"(?:model|KV|compute) buffer size\s*=\s*([0-9.]+)\s*MiB",
+        r"(?:load_tensors|llama_kv_cache|sched_reserve):\s+(RPC\d+)\[([^\]]+)\]\s+"
+        r"(model|KV|compute) buffer size\s*=\s*([0-9.]+)\s*MiB",
         re.IGNORECASE,
     )
-    observed_buffers: dict[tuple[str, str], dict[str, float]] = {}
+    rows_by_endpoint: dict[str, list[dict[str, Any]]] = {}
+    for row in resolution.enumeration:
+        endpoint = normalize_endpoint(str(row.get("endpoint") or ""))
+        rows_by_endpoint.setdefault(endpoint, []).append(dict(row))
+    observed_buffers: dict[str, dict[str, Any]] = {}
     for line in log_lines:
         match = buffer_re.search(line)
-        if not match or "model buffer" not in line.lower():
+        if not match:
             continue
-        local_id, endpoint, amount = match.groups()
-        observed_buffers[(normalize_endpoint(endpoint), local_id)] = {"model_mib": float(amount)}
-    # The llama.cpp log reports local RPC ids per endpoint. All planned
-    # endpoint/device pairs must have a model buffer before evidence is raised.
-    expected_pairs: list[tuple[str, str]] = []
-    endpoint_order = []
-    for raw in re.split(r"\s*,\s*", command.split("--rpc", 1)[1].split()[0]) if "--rpc" in command else []:
-        endpoint = normalize_endpoint(raw)
-        if endpoint and endpoint not in endpoint_order:
-            endpoint_order.append(endpoint)
-    def _local_rpc_sort_key(local_id: str) -> tuple[int, str]:
-        match = re.search(r"(\d+)$", local_id)
-        return (int(match.group(1)) if match else 10**6, local_id)
-
-    for endpoint in endpoint_order:
-        local_ids = sorted(
-            {
-                local_id
-                for (observed_endpoint, local_id) in observed_buffers
-                if observed_endpoint == endpoint
-            },
-            key=_local_rpc_sort_key,
+        local_id, endpoint_raw, kind, amount = match.groups()
+        endpoint = normalize_endpoint(endpoint_raw)
+        if endpoint not in rows_by_endpoint:
+            return None
+        index_match = re.match(r"^RPC(\d+)$", local_id, re.IGNORECASE)
+        if not index_match:
+            return None
+        local_index = int(index_match.group(1))
+        endpoint_rows = rows_by_endpoint[endpoint]
+        if local_index < 0 or local_index >= len(endpoint_rows):
+            return None
+        enum_row = endpoint_rows[local_index]
+        device_key = str(enum_row.get("device_key") or "")
+        if not device_key:
+            return None
+        entry = observed_buffers.setdefault(
+            device_key,
+            {"local_id": local_id, "endpoint": endpoint},
         )
-        for local_id in local_ids:
-            expected_pairs.append((endpoint, local_id))
-    if len(expected_pairs) != len(device_ids):
+        field = {
+            "model": "observed_model_mib",
+            "kv": "observed_kv_mib",
+            "compute": "observed_compute_mib",
+        }[str(kind).strip().lower()]
+        if entry.get(field) is not None and abs(float(entry[field]) - float(amount)) > 1e-9:
+            return None
+        entry[field] = float(amount)
+    expected_keys = list(resolution.device_keys)
+    if set(observed_buffers.keys()) != set(expected_keys):
         return None
-    cursor = 0
-    devices = []
-    for device_id, count, pair in zip(device_ids, layers, expected_pairs):
-        devices.append({"id": device_id, "layers": count, "layer_range": [cursor, cursor + count], **observed_buffers[pair]})
-        cursor += count
+    devices: list[dict[str, Any]] = []
+    for placement_index, (resolved, planned_part) in enumerate(
+        zip(resolution.devices, planned_parts)
+    ):
+        device_key = str(resolved["device_key"])
+        runtime_id = str(resolved["runtime_device_id"])
+        if runtime_id != device_ids[placement_index]:
+            return None
+        buffers = observed_buffers[device_key]
+        layer_row = layer_rows_by_key.get(device_key) or {}
+        observed_layers = (
+            layer_row.get("observed_layers")
+            if layer_row.get("layers_observed") is True
+            else None
+        )
+        row: dict[str, Any] = {
+            "id": runtime_id,
+            "runtime_device_id": runtime_id,
+            "device_key": device_key,
+            "backend_id": device_key,
+            "endpoint": normalize_endpoint(str(resolved["endpoint"])),
+            "placement_index": placement_index,
+            "local_device_id": str(buffers.get("local_id") or ""),
+            "planned_split": planned_part,
+            "observed_layers": observed_layers,
+            "layers_observed": observed_layers is not None,
+            # Compatibility alias; stays None unless explicitly observed.
+            "layers": observed_layers,
+            "observed_model_mib": buffers.get("observed_model_mib"),
+            "observed_kv_mib": buffers.get("observed_kv_mib"),
+            "observed_compute_mib": buffers.get("observed_compute_mib"),
+        }
+        if row["observed_model_mib"] is not None:
+            row["model_mib"] = row["observed_model_mib"]
+        if observed_layers is not None:
+            if layer_row.get("layer_range") is not None:
+                row["layer_range"] = list(layer_row["layer_range"])
+        devices.append(row)
+    layers_observed = bool(devices) and all(
+        row["layers_observed"] for row in devices
+    )
+    memory_observed = any(
+        row.get(field) is not None
+        for row in devices
+        for field in (
+            "observed_model_mib",
+            "observed_kv_mib",
+            "observed_compute_mib",
+        )
+    )
     return {
         "tensor_split": observed_split,
+        "planned_split": planned_parts,
         "devices": devices,
         "source": "runtime_log",
         "device_observed": True,
-        "evidence": "live_coordinator_command_line_and_model_buffers",
+        "layers_observed": layers_observed,
+        "memory_observed": memory_observed,
+        "evidence": "live_coordinator_command_line_and_device_buffers",
+        "rpc_endpoints": list(rpc_endpoints),
         "command": command,
     }
 
@@ -2263,7 +2726,10 @@ def _append_log(line: str) -> None:
             if len(_allocation_lines) > 80:
                 _allocation_lines[:] = _allocation_lines[-80:]
             # Incremental best-effort refresh when allocation-ish lines appear.
-            parsed = parse_actual_allocation(_allocation_lines)
+            parsed = parse_actual_allocation(
+                _allocation_lines,
+                placement=dict(_placement) if isinstance(_placement, dict) else None,
+            )
             if parsed:
                 _actual_allocation = parsed
         if READINESS_RE.search(stripped):
@@ -2880,14 +3346,54 @@ def _start_server_process(
         dict(device)
         for device in (devices or (membership or {}).get("devices") or [])
     ]
-    # A joint probe may assign global RPC ids (for example RPC2/RPC3), but a
-    # subset launch has a shorter --rpc list and llama.cpp renumbers it from
-    # RPC0. Freeze one placement plan for the selected order, then derive the
-    # argv and local evidence mapping from that same plan.
+    # Complete enumeration covers every device at every included endpoint
+    # (including unselected backends) in endpoint/within-endpoint order. For a
+    # joint launch membership devices are authoritative; placement may carry
+    # the same complete enumeration explicitly.
+    complete_enumeration: list[dict] | None = None
+    if isinstance(placement, dict):
+        raw_enum = (
+            placement.get("device_enumeration")
+            or placement.get("rpc_enumeration")
+        )
+        if raw_enum:
+            complete_enumeration = [
+                dict(row) for row in raw_enum if isinstance(row, Mapping)
+            ]
+    if complete_enumeration is None and isinstance(membership, dict):
+        membership_devices = membership.get("devices")
+        if membership_devices:
+            complete_enumeration = [
+                dict(row) for row in membership_devices if isinstance(row, Mapping)
+            ]
+    if complete_enumeration is None and isinstance(placement, dict):
+        placement_rows = [
+            dict(row)
+            for row in (placement.get("predicted_devices") or placement.get("devices") or [])
+            if isinstance(row, Mapping)
+        ]
+        if placement_rows:
+            endpoints_by_id = {
+                str(row.get("id") or "").strip(): _launch_endpoint(row)
+                for row in raw_snapshot
+                if str(row.get("id") or "").strip() and _launch_endpoint(row)
+            }
+            filled_rows: list[dict] = []
+            for row in placement_rows:
+                if not _launch_endpoint(row):
+                    rid = str(row.get("id") or "").strip()
+                    if rid in endpoints_by_id:
+                        row["endpoint"] = endpoints_by_id[rid]
+                if _launch_endpoint(row):
+                    filled_rows.append(row)
+            if len(filled_rows) == len(placement_rows):
+                complete_enumeration = filled_rows
     if not raw_snapshot:
         raise _launch_plan.PlanValidationError(
             "Cannot launch without an ordered RPC device snapshot."
         )
+    if complete_enumeration is None:
+        complete_enumeration = [dict(row) for row in raw_snapshot]
     _validate_launch_device_ids(raw_snapshot, require_ids=False)
     meta = meta or {}
     plan, _split_text, _persistent_ids, _adapter_rows = _prepare_launch_plan_rows(
@@ -2899,6 +3405,7 @@ def _start_server_process(
         schedule_mode=schedule_mode,
         model_id=str(meta.get("id") or ""),
         quant=meta.get("quant"),
+        device_enumeration=complete_enumeration,
     )
     debug_args = list(llama_debug_verbose_args())
     runtime_args = list(llama_runtime_args())
@@ -2914,28 +3421,54 @@ def _start_server_process(
         _set_argv_flag(cmd, "--tensor-split", None)
 
     merged_rows = _merge_device_rows_with_placement(raw_snapshot, placement)
+    if len(merged_rows) != len(plan.slots):
+        raise _launch_plan.PlanValidationError(
+            "merged launch rows do not match frozen placement slots"
+        )
+    resolution = _launch_plan.resolve_plan_rpc_devices(plan)
     snapshot: list[dict] = []
-    for index, row in enumerate(merged_rows):
+    for index, (row, slot, resolved) in enumerate(
+        zip(merged_rows, plan.slots, resolution.devices)
+    ):
+        runtime_id = str(resolved["runtime_device_id"])
+        if runtime_id != command_plan.runtime_device_ids[index]:
+            raise _launch_plan.PlanValidationError(
+                "compiled runtime device id disagrees with resolved placement mapping"
+            )
+        persistent = slot.backend_id
         local = dict(row)
-        endpoint = _launch_endpoint(local)
-        local["id"] = f"RPC{index}"
-        if endpoint:
-            local["device_key"] = f"{endpoint}|RPC{index}"
-        slot = plan.slots[index]
-        if local.get("layers") is None:
-            local["layers"] = slot.layers
-        if local.get("layer_range") is None:
-            local["layer_range"] = list(slot.layer_range)
-        if local.get("split") is None:
-            local["split"] = slot.split
+        local["endpoint"] = normalize_endpoint(slot.endpoint)
+        local["device_key"] = persistent
+        local["backend_id"] = persistent
+        local["id"] = runtime_id
+        local["runtime_device_id"] = runtime_id
+        local["placement_index"] = index
+        local["layers"] = slot.layers
+        local["layer_range"] = list(slot.layer_range)
+        local["split"] = slot.split
         snapshot.append(local)
 
     launch_rpc = ",".join(command_plan.rpc_endpoints) or rpc
     launch_placement = dict(placement) if isinstance(placement, dict) else {}
     launch_placement["predicted_devices"] = [dict(row) for row in snapshot]
     launch_placement["devices"] = [dict(row) for row in snapshot]
-    if has_tensor_split:
-        launch_placement["tensor_split"] = command_plan.tensor_split
+    launch_placement["tensor_split"] = command_plan.tensor_split
+    launch_placement["rpc_endpoints"] = list(command_plan.rpc_endpoints)
+    launch_placement["runtime_device_ids"] = list(command_plan.runtime_device_ids)
+    launch_placement["device_keys"] = list(resolution.device_keys)
+    launch_placement["placement_indices"] = list(resolution.placement_indices)
+    launch_placement["device_enumeration"] = [
+        dict(row) for row in resolution.enumeration
+    ]
+    launch_placement["device_mapping"] = [
+        {
+            "placement_index": int(resolved["placement_index"]),
+            "device_key": str(resolved["device_key"]),
+            "runtime_device_id": str(resolved["runtime_device_id"]),
+            "endpoint": str(resolved["endpoint"]),
+        }
+        for resolved in resolution.devices
+    ]
     # Final fail-closed admission gate: validate the exact generated command
     # and ordered local device snapshot before any process/diagnostics state is
     # created.  Never run inside _lock.
@@ -2997,8 +3530,9 @@ def _start_server_process(
         schedule_mode=schedule_mode,
         membership=membership or {
             "profile": CORE_PROFILE_NAME,
-            "endpoints": [str(d.get("endpoint") or "") for d in snapshot],
-            "device_ids": [str(d.get("id") or "") for d in snapshot],
+            "endpoints": list(command_plan.rpc_endpoints),
+            "device_ids": list(command_plan.runtime_device_ids),
+            "device_keys": list(command_plan.device_keys),
         },
         tensor_split=launch_tensor_split,
         actual=None,
@@ -3229,6 +3763,60 @@ def prepare_launch_plan(
             placement = dict(placement)
             placement["predicted_devices"] = ordered_pred
 
+    placement = dict(placement)
+    selected_before_resolution = [
+        dict(row)
+        for row in (
+            placement.get("predicted_devices") or placement.get("devices") or []
+        )
+        if isinstance(row, Mapping)
+    ]
+    if selected_before_resolution:
+        normalized_selected: list[dict[str, Any]] = []
+        selected_endpoints: list[str] = []
+        for row in selected_before_resolution:
+            item = dict(row)
+            endpoint = _launch_endpoint(item)
+            key = _persistent_device_id(item, endpoint)
+            item["endpoint"] = endpoint
+            item["device_key"] = key
+            item["backend_id"] = key
+            normalized_selected.append(item)
+            if endpoint and endpoint not in selected_endpoints:
+                selected_endpoints.append(endpoint)
+        enumeration_rows = [
+            dict(row) for row in membership.get("devices") or []
+        ]
+        resolution = _launch_plan.resolve_rpc_device_ids(
+            normalized_selected,
+            enumeration_rows,
+            selected_endpoints,
+        )
+        resolved_predicted = [dict(row) for row in resolution.devices]
+        placement["predicted_devices"] = resolved_predicted
+        placement["devices"] = [dict(row) for row in resolved_predicted]
+        placement["rpc_endpoints"] = list(resolution.included_endpoints)
+        placement["runtime_device_ids"] = list(resolution.runtime_device_ids)
+        placement["device_keys"] = list(resolution.device_keys)
+        placement["placement_indices"] = list(resolution.placement_indices)
+        placement["device_enumeration"] = [
+            dict(row) for row in resolution.enumeration
+        ]
+        placement["device_mapping"] = [
+            {
+                "placement_index": int(row["placement_index"]),
+                "device_key": str(row["device_key"]),
+                "runtime_device_id": str(row["runtime_device_id"]),
+                "endpoint": str(row["endpoint"]),
+            }
+            for row in resolution.devices
+        ]
+    else:
+        placement["device_enumeration"] = [
+            dict(row) for row in membership.get("devices") or []
+        ]
+    if membership.get("device_keys"):
+        placement["membership_device_keys"] = list(membership["device_keys"])
     tensor_split = placement.get("tensor_split") or None
     candidate = reuse_fingerprint(
         path=path,
@@ -3762,7 +4350,10 @@ def status_dict() -> dict:
         download = _model_manager.status()
         # Re-parse if we have logs but no actual yet.
         if actual is None and (_allocation_lines or _log_lines):
-            actual = parse_actual_allocation(list(_allocation_lines) + list(_log_lines))
+            actual = parse_actual_allocation(
+                list(_allocation_lines) + list(_log_lines),
+                placement=placement,
+            )
         match = placement_match(placement, actual)
         verification = placement_verification(actual, match)
         predicted = None

@@ -110,10 +110,13 @@ class BackendBudget:
     rpc_rtt_ms: float | None = None
     online: bool = True
     excluded_reason: str = ""
+    device_key_value: str = ""
 
     @property
     def device_key(self) -> str:
         """Stable host/backend identity used for measured performance data."""
+        if self.device_key_value:
+            return self.device_key_value
         return device_uid(self)
 
 
@@ -254,8 +257,18 @@ def _host_of(endpoint: str) -> str:
 def device_uid(dev: dict[str, Any] | BackendBudget) -> str:
     """Stable key for a logical RPC backend (hetero hosts expose multiple)."""
     if isinstance(dev, BackendBudget):
+        if dev.device_key_value:
+            return dev.device_key_value
         endpoint, rid = dev.endpoint, dev.id
     else:
+        explicit = str(
+            dev.get("device_key")
+            or dev.get("persistent_device_key")
+            or dev.get("backend_id")
+            or ""
+        ).strip()
+        if explicit:
+            return explicit
         endpoint = str(dev.get("endpoint") or "")
         rid = str(dev.get("id") or "")
     return f"{endpoint}|{rid}" if rid else endpoint
@@ -337,7 +350,7 @@ def build_budgets(
         if dev.get("online") is False or dev.get("worker") == "down":
             online = False
         dev_id = str(dev.get("id") or "")
-        key = device_uid({"endpoint": endpoint, "id": dev_id})
+        key = device_uid(dev)
         budget = BackendBudget(
             endpoint=endpoint,
             kind=kind,
@@ -345,6 +358,7 @@ def build_budgets(
             total_mib=total,
             free_mib=free,
             shared_group=_shared_group(endpoint, kind, dev_id),
+            device_key_value=key,
             layer_ms=(layer_ms_by_device or {}).get(
                 key,
                 (layer_ms_by_endpoint or {}).get(endpoint),

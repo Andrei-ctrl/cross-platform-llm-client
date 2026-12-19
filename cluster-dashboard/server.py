@@ -1103,10 +1103,15 @@ def parse_rpc_devices(text: str) -> list[dict]:
             line,
         )
         if match:
+            device_id = match.group(1)
+            endpoint = match.group(2)
             devices.append(
                 {
-                    "id": match.group(1),
-                    "endpoint": match.group(2),
+                    "id": device_id,
+                    "probe_id": device_id,
+                    "runtime_device_id": device_id,
+                    "device_key": f"{endpoint}|{device_id}",
+                    "endpoint": endpoint,
                     "total_mib": int(match.group(3)),
                     "free_mib": int(match.group(4)),
                 }
@@ -1519,11 +1524,29 @@ def _active_coordinator_devices_by_endpoint(status: dict | None = None) -> dict[
     verified = _verified_placement_context(status)
     if verified.get("active"):
         grouped: dict[str, list[dict]] = {}
-        for row in _placement_observation_rows(verified):
+        raw_placement = status.get("placement") if isinstance(status, dict) else None
+        enumeration = (
+            raw_placement.get("device_enumeration")
+            if isinstance(raw_placement, dict)
+            else None
+        )
+        source_rows: list[dict] = []
+        if isinstance(enumeration, list) and enumeration:
+            source_rows = [dict(row) for row in enumeration if isinstance(row, dict)]
+        else:
+            source_rows = _placement_observation_rows(verified)
+        for row in source_rows:
             ep = _normalized_endpoint(str(row.get("endpoint") or ""))
             if not ep:
                 continue
-            grouped.setdefault(ep, []).append(row)
+            item = dict(row)
+            if not item.get("device_key"):
+                original_id = str(
+                    item.get("probe_id") or item.get("id") or ""
+                ).strip()
+                if original_id:
+                    item["device_key"] = f"{ep}|{original_id}"
+            grouped.setdefault(ep, []).append(item)
         if grouped:
             return grouped
 
@@ -1549,23 +1572,35 @@ def _active_coordinator_devices_by_endpoint(status: dict | None = None) -> dict[
         # endpoint owned by this dashboard; remote peers can still be probed.
         if not parsed or parsed[0] not in _LOOPBACK_HOSTS:
             continue
-        grouped.setdefault(ep, []).append(
-            {
-                "id": str(row.get("id") or f"RPC{len(grouped.get(ep, []))}"),
-                "endpoint": ep,
-                "total_mib": int(row.get("total_mib") or 0),
-                "free_mib": int(row.get("free_mib") or 0),
-                "observation_source": "coordinator_membership",
-                "provenance": "coordinator_membership",
-                "memory_source": "coordinator_membership",
-                "observed_at": None,
-            }
-        )
+        original_id = str(row.get("id") or "").strip()
+        item = {
+            "id": original_id or f"RPC{len(grouped.get(ep, []))}",
+            "endpoint": ep,
+            "total_mib": int(row.get("total_mib") or 0),
+            "free_mib": int(row.get("free_mib") or 0),
+            "observation_source": "coordinator_membership",
+            "provenance": "coordinator_membership",
+            "memory_source": "coordinator_membership",
+            "observed_at": None,
+        }
+        device_key = str(row.get("device_key") or row.get("backend_id") or "").strip()
+        if not device_key and item["id"]:
+            device_key = f"{ep}|{item['id']}"
+        if device_key:
+            item["device_key"] = device_key
+        if original_id:
+            item["probe_id"] = str(row.get("probe_id") or original_id)
+        grouped.setdefault(ep, []).append(item)
     return grouped
 
 
 def _list_rpc_devices(targets: str, *, timeout: float = 25) -> list[dict]:
-    """Ask llama-cli for device memory on a comma-separated --rpc list."""
+    """Ask llama-cli for device memory on a comma-separated --rpc list.
+
+    Returned rows always use requested-order global ``RPCn`` ids plus their
+    preserved persistent ``device_key``. Covered active rows and per-peer
+    probes are merged per endpoint in the requested endpoint order.
+    """
     if not targets:
         return []
     endpoints = [part.strip() for part in targets.split(",") if part.strip()]
@@ -1577,30 +1612,15 @@ def _list_rpc_devices(targets: str, *, timeout: float = 25) -> list[dict]:
     for endpoint in endpoints:
         rows = active.get(_normalized_endpoint(endpoint))
         if rows:
-            covered[endpoint] = rows
+            covered[_normalized_endpoint(endpoint)] = rows
         else:
             remaining.append(endpoint)
     probed: list[dict] = []
     if remaining:
         probed = _probe_rpc_devices_cli(",".join(remaining), timeout=timeout)
     if not covered:
-        return probed
-    by_endpoint: dict[str, list[dict]] = {}
-    for row in probed:
-        key = _normalized_endpoint(str(row.get("endpoint") or ""))
-        by_endpoint.setdefault(key, []).append(row)
-    merged: list[dict] = []
-    for endpoint in endpoints:
-        key = _normalized_endpoint(endpoint)
-        rows = covered.get(endpoint)
-        if rows is None:
-            rows = by_endpoint.get(key, [])
-        for row in rows:
-            merged.append(dict(row))
-    # Re-number globally to match a joint --list-devices probe.
-    for index, row in enumerate(merged):
-        row["id"] = f"RPC{index}"
-    return merged
+        return _merge_covered_device_rows(endpoints, {}, probed)
+    return _merge_covered_device_rows(endpoints, covered, probed)
 
 
 def observe_load_failure(endpoints: list[str]) -> LoadFailureObservation:
@@ -1631,24 +1651,79 @@ def _merge_covered_device_rows(
     covered: dict[str, list[dict]],
     probed: list[dict],
 ) -> list[dict]:
-    """Merge authoritative covered endpoint rows with probed rows in order."""
-    if not covered:
-        return [dict(row) for row in probed]
+    """Merge authoritative covered endpoint rows with probed rows in order.
+
+    Per-endpoint enumeration order is preserved and re-indexed continuously in
+    the requested endpoint order to match a joint ``--list-devices`` probe.
+    Existing persistent ``device_key`` values are never overwritten.
+    """
+    covered_norm: dict[str, list[dict]] = {}
+    for endpoint, rows in (covered or {}).items():
+        key = _normalized_endpoint(str(endpoint))
+        if key and isinstance(rows, list):
+            covered_norm[key] = [dict(row) for row in rows if isinstance(row, dict)]
     probed_by_endpoint: dict[str, list[dict]] = {}
-    for row in probed:
+    for row in probed or []:
+        if not isinstance(row, dict):
+            continue
         key = _normalized_endpoint(str(row.get("endpoint") or ""))
-        probed_by_endpoint.setdefault(key, []).append(dict(row))
+        if key:
+            probed_by_endpoint.setdefault(key, []).append(dict(row))
+    fallback_single = (
+        len(endpoints) == 1
+        and not covered_norm
+        and bool(probed)
+        and not probed_by_endpoint.get(_normalized_endpoint(endpoints[0]))
+    )
     merged: list[dict] = []
+    seen_keys: set[str] = set()
     for endpoint in endpoints:
         key = _normalized_endpoint(endpoint)
-        rows = covered.get(key)
+        rows = covered_norm.get(key)
         if rows is None:
             rows = probed_by_endpoint.get(key, [])
+        if not rows and fallback_single:
+            rows = []
+            for raw_row in probed:
+                if not isinstance(raw_row, dict):
+                    continue
+                item = dict(raw_row)
+                old_endpoint = _normalized_endpoint(str(item.get("endpoint") or ""))
+                if old_endpoint:
+                    old_key = str(item.get("device_key") or "")
+                    if old_key.startswith(f"{old_endpoint}|"):
+                        item["device_key"] = f"{key}|{old_key.split('|', 1)[1]}"
+                item["endpoint"] = key
+                rows.append(item)
         for row in rows:
-            merged.append(dict(row))
+            item = dict(row)
+            item["endpoint"] = key or str(row.get("endpoint") or "")
+            original_id = str(
+                item.get("probe_id") or item.get("id") or ""
+            ).strip()
+            device_key = str(
+                item.get("device_key")
+                or item.get("persistent_device_key")
+                or item.get("backend_id")
+                or ""
+            ).strip()
+            if not device_key:
+                device_key = (
+                    f"{item['endpoint']}|{original_id}"
+                    if original_id
+                    else item["endpoint"]
+                )
+            if device_key in seen_keys:
+                continue
+            seen_keys.add(device_key)
+            item["device_key"] = device_key
+            if original_id and not item.get("probe_id"):
+                item["probe_id"] = original_id
+            merged.append(item)
     for index, row in enumerate(merged):
-        if row.get("id"):
-            row["id"] = f"RPC{index}"
+        runtime_id = f"RPC{index}"
+        row["id"] = runtime_id
+        row["runtime_device_id"] = runtime_id
     return merged
 
 
@@ -1693,51 +1768,22 @@ def _list_rpc_devices_resilient(
             reachable.append(endpoint)
     if len(reachable) != len(remaining):
         merged: list[dict] = []
-        seen: set[str] = set()
         for endpoint in reachable:
-            for row in _list_rpc_devices(endpoint, timeout=timeout):
-                ep = str(row.get("endpoint") or "")
-                rid = str(row.get("id") or "")
-                key = f"{ep}|{rid}" if rid else ep
-                if not ep or key in seen:
-                    continue
-                seen.add(key)
-                merged.append(row)
-        if covered:
-            return _merge_covered_device_rows(endpoints, covered, merged)
-        for index, row in enumerate(merged):
-            row["id"] = f"RPC{index}"
-        return merged
+            merged.extend(_list_rpc_devices(endpoint, timeout=timeout))
+        return _merge_covered_device_rows(endpoints, covered, merged)
 
     joint = _list_rpc_devices(probe_targets, timeout=timeout)
     if joint:
-        if covered:
-            return _merge_covered_device_rows(endpoints, covered, joint)
-        return joint
+        return _merge_covered_device_rows(endpoints, covered, joint)
     if len(remaining) <= 1:
-        if covered:
-            return _merge_covered_device_rows(endpoints, covered, joint)
-        return joint
+        return _merge_covered_device_rows(endpoints, covered, joint)
     merged = []
-    seen = set()
     for endpoint in remaining:
         hostport = endpoint_host_port(endpoint)
         if hostport and not port_open(hostport[0], hostport[1], timeout=0.8):
             continue
-        for row in _list_rpc_devices(endpoint, timeout=timeout):
-            ep = str(row.get("endpoint") or "")
-            rid = str(row.get("id") or "")
-            key = f"{ep}|{rid}" if rid else ep
-            if not ep or key in seen:
-                continue
-            seen.add(key)
-            merged.append(row)
-    if covered:
-        return _merge_covered_device_rows(endpoints, covered, merged)
-    # Re-number globally when falling back to per-host probes (ids may repeat).
-    for index, row in enumerate(merged):
-        row["id"] = f"RPC{index}"
-    return merged
+        merged.extend(_list_rpc_devices(endpoint, timeout=timeout))
+    return _merge_covered_device_rows(endpoints, covered, merged)
 
 
 def refresh_rpc(

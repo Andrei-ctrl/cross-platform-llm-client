@@ -60,7 +60,7 @@ class LaunchPlanCommandIntegrationTests(unittest.TestCase):
         ):
             command = distributed.build_server_command(
                 Path("model.gguf"),
-                "ignored:1",
+                "127.0.0.1:50052,andruserver:50052",
                 2048,
                 "2,1",
                 devices=devices,
@@ -102,10 +102,16 @@ class LaunchPlanCommandIntegrationTests(unittest.TestCase):
             ],
         )
 
-    def test_build_server_command_subset_renumbering_is_deterministic(self):
-        devices = [
-            _device("andruserver:50052", "RPC5", device_key="andruserver:50052|RPC5"),
+    def test_build_server_command_subset_uses_complete_enumeration(self):
+        enumeration = [
+            _device("andruserver:50052", "RPC0", device_key="andruserver:50052|RPC0"),
+            _device("andruserver:50052", "RPC1", device_key="andruserver:50052|RPC1"),
             _device("10.0.0.2:50052", "RPC2", device_key="10.0.0.2:50052|RPC2"),
+            _device("10.0.0.2:50052", "RPC3", device_key="10.0.0.2:50052|RPC3"),
+        ]
+        selected = [
+            _device("andruserver:50052", "RPC1", device_key="andruserver:50052|RPC1"),
+            _device("10.0.0.2:50052", "RPC3", device_key="10.0.0.2:50052|RPC3"),
         ]
         with (
             mock.patch.object(
@@ -116,41 +122,40 @@ class LaunchPlanCommandIntegrationTests(unittest.TestCase):
         ):
             first = distributed.build_server_command(
                 Path("model.gguf"),
-                "full:1,list:2",
+                "andruserver:50052,10.0.0.2:50052",
                 2048,
                 "1,106",
-                devices=devices,
-                renumber_devices=True,
+                devices=selected,
+                device_enumeration=enumeration,
             )
             second = distributed.build_server_command(
                 Path("model.gguf"),
-                "full:1,list:2",
+                "andruserver:50052,10.0.0.2:50052",
                 2048,
                 "1,106",
-                devices=devices,
-                renumber_devices=True,
+                devices=selected,
+                device_enumeration=enumeration,
             )
         self.assertEqual(first, second)
         self.assertEqual(
             first[first.index("--rpc") + 1],
             "andruserver:50052,10.0.0.2:50052",
         )
-        self.assertEqual(first[first.index("--device") + 1], "RPC0,RPC1")
+        self.assertEqual(first[first.index("--device") + 1], "RPC1,RPC3")
         self.assertEqual(first[first.index("--tensor-split") + 1], "1,106")
 
-        # The frozen plan keeps persistent global identities and maps them to
-        # local launch slots in selected order.
         plan, _split, persistent_ids, _rows = (
             distributed._prepare_launch_plan_rows(
-                devices,
+                selected,
                 ctx=2048,
                 model_path=Path("model.gguf"),
                 tensor_split="1,106",
+                device_enumeration=enumeration,
             )
         )
         self.assertEqual(
             persistent_ids,
-            ["andruserver:50052|RPC5", "10.0.0.2:50052|RPC2"],
+            ["andruserver:50052|RPC1", "10.0.0.2:50052|RPC3"],
         )
         self.assertEqual(
             [slot.backend_id for slot in plan.slots], persistent_ids
@@ -162,13 +167,13 @@ class LaunchPlanCommandIntegrationTests(unittest.TestCase):
             ctx=2048,
         )
         self.assertEqual(
-            command_plan.local_to_backend,
+            command_plan.runtime_to_device_key,
             {
-                "RPC0": "andruserver:50052|RPC5",
-                "RPC1": "10.0.0.2:50052|RPC2",
+                "RPC1": "andruserver:50052|RPC1",
+                "RPC3": "10.0.0.2:50052|RPC3",
             },
         )
-        self.assertEqual(argv[argv.index("--device") + 1], "RPC0,RPC1")
+        self.assertEqual(argv[argv.index("--device") + 1], "RPC1,RPC3")
 
     def test_build_server_command_rejects_split_cardinality_mismatch(self):
         devices = [
@@ -322,11 +327,22 @@ class LaunchPlanStartIntegrationTests(unittest.TestCase):
             self.assertEqual(distributed._rpc_used, "10.0.0.2:50053,10.0.0.1:50052")
             self.assertEqual(distributed._tensor_split, "6,4")
 
-            # Placement evidence was renumbered to the exact local launch ids
-            # and selected subset only, matching the command flags.
+            # Snapshot rows carry resolved runtime ids, placement indices and
+            # preserved persistent device keys matching the exact command.
             launch_rows = placement["predicted_devices"]
             self.assertEqual(placement["devices"], launch_rows)
             self.assertEqual([row["id"] for row in launch_rows], ["RPC0", "RPC1"])
+            self.assertEqual(
+                [row["runtime_device_id"] for row in launch_rows],
+                ["RPC0", "RPC1"],
+            )
+            self.assertEqual(
+                [row["placement_index"] for row in launch_rows], [0, 1]
+            )
+            self.assertEqual(
+                [row["device_key"] for row in launch_rows],
+                ["10.0.0.2:50053|RPC4", "10.0.0.1:50052|RPC1"],
+            )
             self.assertEqual(
                 [row["endpoint"] for row in launch_rows],
                 ["10.0.0.2:50053", "10.0.0.1:50052"],

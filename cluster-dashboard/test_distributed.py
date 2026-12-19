@@ -158,9 +158,39 @@ class DistributedTests(unittest.TestCase):
         self.assertEqual(distributed.placement_verification(actual, True), "runtime_verified")
 
     def test_runtime_process_allocation_verifies_live_command(self):
+        endpoints = ["127.0.0.1:50052", "192.168.1.14:50053"]
+        enumeration = [
+            {
+                "id": "RPC0",
+                "endpoint": endpoints[0],
+                "device_key": f"{endpoints[0]}|RPC0",
+            },
+            {
+                "id": "RPC1",
+                "endpoint": endpoints[1],
+                "device_key": f"{endpoints[1]}|RPC1",
+            },
+        ]
         predicted = {
             "tensor_split": "1,3",
-            "predicted_devices": [{"id": "RPC0"}, {"id": "RPC1"}],
+            "rpc_endpoints": endpoints,
+            "device_enumeration": enumeration,
+            "predicted_devices": [
+                {
+                    "id": "RPC0",
+                    "runtime_device_id": "RPC0",
+                    "device_key": f"{endpoints[0]}|RPC0",
+                    "endpoint": endpoints[0],
+                    "placement_index": 0,
+                },
+                {
+                    "id": "RPC1",
+                    "runtime_device_id": "RPC1",
+                    "device_key": f"{endpoints[1]}|RPC1",
+                    "endpoint": endpoints[1],
+                    "placement_index": 1,
+                },
+            ],
         }
         command_bytes = (
             b"llama-server\x00--rpc\x00"
@@ -186,7 +216,22 @@ class DistributedTests(unittest.TestCase):
                 actual = distributed.runtime_process_allocation(1234, predicted)
         self.assertIsNotNone(actual)
         self.assertEqual(actual["source"], "runtime_log")
-        self.assertEqual(distributed.placement_verification(actual, True), "runtime_verified")
+        self.assertEqual(
+            [row["device_key"] for row in actual["devices"]],
+            [f"{endpoints[0]}|RPC0", f"{endpoints[1]}|RPC1"],
+        )
+        # Command line + buffer observations verify device/memory identity but
+        # cannot certify exact layer placement without explicit layer logs.
+        self.assertFalse(actual["layers_observed"])
+        self.assertEqual(
+            [row["observed_layers"] for row in actual["devices"]], [None, None]
+        )
+        self.assertEqual(
+            [row["observed_model_mib"] for row in actual["devices"]],
+            [332.0, 166.0],
+        )
+        self.assertEqual(distributed.placement_verification(actual, True), "runtime_memory_observed")
+        self.assertNotEqual(distributed.placement_verification(actual, True), "runtime_verified")
 
     def test_runtime_flags_fingerprint_tracks_optional_launch_flags(self):
         with mock.patch.object(
@@ -357,11 +402,19 @@ class DistributedTests(unittest.TestCase):
         csv = distributed.offload_device_csv(
             "a:1,b:1",
             [
-                {"id": "RPC2", "endpoint": "a:1"},
-                {"id": "RPC5", "endpoint": "b:1"},
+                {
+                    "id": "RPC2",
+                    "endpoint": "a:1",
+                    "device_key": "a:1|RPC2",
+                },
+                {
+                    "id": "RPC5",
+                    "endpoint": "b:1",
+                    "device_key": "b:1|RPC5",
+                },
             ],
         )
-        self.assertEqual(csv, "RPC2,RPC5")
+        self.assertEqual(csv, "RPC0,RPC1")
 
     def test_reuse_requires_workers_and_flags(self):
         base = distributed.reuse_fingerprint(

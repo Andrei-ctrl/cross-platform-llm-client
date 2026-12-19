@@ -25,6 +25,7 @@ from pathlib import Path
 import shlex
 from typing import Any
 
+import launch_plan as _launch_plan
 from gguf_inspect import (
     GGUFInfo,
     ModelSizeTable,
@@ -445,29 +446,49 @@ def _resolve_device_rows(
         rows = []
         source = "none"
     if isinstance(placement, Mapping) and source == "devices" and rows:
-        # Fill missing memory/placement fields from matching placement rows.
+        # Fill missing memory/placement fields from matching placement rows,
+        # matching persistent keys first and never collapsing same literal id
+        # from different endpoints.
         placement_rows = placement.get("predicted_devices") or placement.get("devices") or []
-        by_id: dict[str, dict[str, Any]] = {}
+        by_key: dict[str, dict[str, Any]] = {}
+        by_id_endpoint: dict[tuple[str, str], list[dict[str, Any]]] = {}
         by_endpoint: dict[str, list[dict[str, Any]]] = {}
         for raw in placement_rows:
             if not isinstance(raw, Mapping):
                 continue
-            rid = str(raw.get("id") or "").strip().casefold()
-            if rid:
-                by_id[rid] = dict(raw)
-            endpoint = _normalize_endpoint(raw.get("endpoint"))
+            item = dict(raw)
+            endpoint = _normalize_endpoint(item.get("endpoint"))
+            key = str(
+                item.get("device_key")
+                or item.get("persistent_device_key")
+                or item.get("backend_id")
+                or ""
+            ).strip()
+            if key:
+                by_key[key] = item
+            rid = str(item.get("id") or "").strip().casefold()
+            if endpoint and rid:
+                by_id_endpoint.setdefault((endpoint, rid), []).append(item)
             if endpoint:
-                by_endpoint.setdefault(endpoint, []).append(dict(raw))
+                by_endpoint.setdefault(endpoint, []).append(item)
         merged: list[dict[str, Any]] = []
         for row in rows:
-            candidate = None
-            rid = str(row.get("id") or "").strip().casefold()
-            if rid and rid in by_id:
-                candidate = by_id[rid]
+            endpoint = _normalize_endpoint(row.get("endpoint"))
+            key = str(
+                row.get("device_key")
+                or row.get("persistent_device_key")
+                or row.get("backend_id")
+                or ""
+            ).strip()
+            candidate = by_key.get(key) if key else None
             if candidate is None:
-                endpoint = _normalize_endpoint(row.get("endpoint"))
-                matches = by_endpoint.get(endpoint) or []
+                rid = str(row.get("id") or "").strip().casefold()
+                matches = by_id_endpoint.get((endpoint, rid)) or [] if rid else []
                 if len(matches) == 1:
+                    candidate = matches[0]
+            if candidate is None:
+                matches = by_endpoint.get(endpoint) or []
+                if len(matches) == 1 and not key:
                     candidate = matches[0]
             if candidate is not None:
                 combined = dict(candidate)
@@ -611,29 +632,115 @@ def _resolve_command(
             },
         )
 
-    row_ids = [str(row.get("id") or "").strip() for row in rows]
-    row_ids_upper = [rid.upper() for rid in row_ids]
+    row_ids = [
+        str(row.get("runtime_device_id") or row.get("id") or "").strip()
+        for row in rows
+    ]
+    row_keys = [
+        str(
+            row.get("device_key")
+            or row.get("persistent_device_key")
+            or row.get("backend_id")
+            or ""
+        ).strip()
+        for row in rows
+    ]
     if any(not rid for rid in row_ids):
-        row_ids_complete = False
-    else:
-        row_ids_complete = True
-    device_upper = [part.upper() for part in device_parts]
-    if row_ids_complete and device_upper == row_ids_upper:
-        command["renumbered"] = False
-    else:
-        expected_local = [f"RPC{index}" for index in range(row_count)]
-        if device_parts == expected_local:
-            command["renumbered"] = True
-        else:
+        raise AdmissionError(
+            "Memory admission rejected launch: ordered device slot is missing its "
+            "resolved runtime device id.",
+            code="invalid_placement",
+            evidence={"command": command, "placement_device_ids": row_ids},
+        )
+    for rid in row_ids:
+        if not _launch_plan._valid_runtime_device_id(rid):
             raise AdmissionError(
-                "Memory admission rejected launch: --device order/ids do not match "
-                f"placement slots (command={device_parts}, placement={row_ids or expected_local}).",
-                code="command_device_mismatch",
-                evidence={
-                    "command": command,
-                    "placement_device_ids": row_ids,
-                },
+                "Memory admission rejected launch: device slot id "
+                f"{rid!r} is not a global RPCk runtime id.",
+                code="invalid_placement",
+                evidence={"command": command, "placement_device_ids": row_ids},
             )
+    if len({rid.upper() for rid in row_ids}) != len(row_ids):
+        raise AdmissionError(
+            "Memory admission rejected launch: duplicate resolved runtime device "
+            f"id(s): {row_ids}.",
+            code="invalid_placement",
+            evidence={"command": command, "placement_device_ids": row_ids},
+        )
+    if isinstance(placement, Mapping):
+        placement_rids = placement.get("runtime_device_ids")
+        if isinstance(placement_rids, (list, tuple)) and placement_rids:
+            if [str(item) for item in placement_rids] != row_ids:
+                raise AdmissionError(
+                    "Memory admission rejected launch: ordered device rows disagree "
+                    "with placement runtime_device_ids.",
+                    code="command_device_mismatch",
+                    evidence={
+                        "command": command,
+                        "placement_device_ids": row_ids,
+                        "placement_runtime_device_ids": [str(item) for item in placement_rids],
+                    },
+                )
+        placement_keys = placement.get("device_keys")
+        if isinstance(placement_keys, (list, tuple)) and placement_keys:
+            if [str(item) for item in placement_keys] != row_keys:
+                raise AdmissionError(
+                    "Memory admission rejected launch: ordered device rows disagree "
+                    "with placement persistent device_keys.",
+                    code="command_device_mismatch",
+                    evidence={
+                        "command": command,
+                        "placement_device_keys": row_keys,
+                        "placement_expected_device_keys": [str(item) for item in placement_keys],
+                    },
+                )
+        enumeration = placement.get("device_enumeration")
+        placement_rpc = placement.get("rpc_endpoints")
+        if (
+            isinstance(enumeration, (list, tuple))
+            and enumeration
+            and isinstance(placement_rpc, (list, tuple))
+            and placement_rpc
+        ):
+            try:
+                resolution = _launch_plan.resolve_rpc_device_ids(
+                    [dict(row) for row in rows],
+                    [dict(item) for item in enumeration if isinstance(item, Mapping)],
+                    [str(item) for item in placement_rpc],
+                )
+            except _launch_plan.PlanValidationError as exc:
+                raise AdmissionError(
+                    "Memory admission rejected launch: placement device mapping "
+                    f"could not be resolved against complete enumeration: {exc}",
+                    code="command_device_mismatch",
+                    evidence={"command": command, "placement_device_ids": row_ids},
+                ) from exc
+            if tuple(row_ids) != resolution.runtime_device_ids or tuple(row_keys) != resolution.device_keys:
+                raise AdmissionError(
+                    "Memory admission rejected launch: device rows do not match "
+                    "resolved complete-enumeration runtime mapping.",
+                    code="command_device_mismatch",
+                    evidence={
+                        "command": command,
+                        "placement_device_ids": row_ids,
+                        "resolved_runtime_device_ids": list(resolution.runtime_device_ids),
+                    },
+                )
+    device_upper = [part.upper() for part in device_parts]
+    row_ids_upper = [rid.upper() for rid in row_ids]
+    if device_upper != row_ids_upper:
+        raise AdmissionError(
+            "Memory admission rejected launch: --device order/ids do not match "
+            "resolved runtime device ids "
+            f"(command={device_parts}, resolved={row_ids}).",
+            code="command_device_mismatch",
+            evidence={
+                "command": command,
+                "placement_device_ids": row_ids,
+            },
+        )
+    command["renumbered"] = False
+    command["device_keys"] = row_keys
 
     row_split_values: list[float] = []
     for index, row in enumerate(rows):
@@ -968,8 +1075,17 @@ def _build_deficit_row(
         non_layer_bytes=non_layer_bytes,
         usable_mib=usable_mib,
     )
+    runtime_id = str(row.get("runtime_device_id") or row.get("id") or f"RPC{index}")
     return {
-        "device_id": str(row.get("id") or f"RPC{index}"),
+        "device_id": runtime_id,
+        "runtime_device_id": runtime_id,
+        "device_key": str(
+            row.get("device_key")
+            or row.get("persistent_device_key")
+            or row.get("backend_id")
+            or ""
+        ),
+        "placement_index": row.get("placement_index", index),
         "endpoint": str(row.get("endpoint") or ""),
         "kind": kind,
         "shared_group": shared_group,
@@ -1154,7 +1270,15 @@ def validate_launch_admission(
             "command": command_info,
             "devices": [
                 {
-                    "device_id": str(row.get("id") or f"RPC{index}"),
+                    "device_id": str(row.get("runtime_device_id") or row.get("id") or ""),
+                    "runtime_device_id": str(row.get("runtime_device_id") or row.get("id") or ""),
+                    "device_key": str(
+                        row.get("device_key")
+                        or row.get("persistent_device_key")
+                        or row.get("backend_id")
+                        or ""
+                    ),
+                    "placement_index": row.get("placement_index", index),
                     "endpoint": str(row.get("endpoint") or ""),
                     "layer_range": list(ranges[index]) if index < len(ranges) else None,
                 }
@@ -1237,7 +1361,13 @@ def validate_launch_admission(
         kind, seen_pc = _kind_for_row(
             row, seen_pc=seen_pc, phone_hosts=set(phone_hosts or set())
         )
-        device_id = str(row.get("id") or f"RPC{index}")
+        device_id = str(row.get("runtime_device_id") or row.get("id") or f"RPC{index}")
+        device_key = str(
+            row.get("device_key")
+            or row.get("persistent_device_key")
+            or row.get("backend_id")
+            or ""
+        )
         endpoint = str(row.get("endpoint") or "")
         shared_group = _shared_group_for_row(
             row, kind=kind, endpoint=endpoint, device_id=device_id
@@ -1292,6 +1422,9 @@ def validate_launch_admission(
                 "index": index,
                 "row": row,
                 "device_id": device_id,
+                "runtime_device_id": device_id,
+                "device_key": device_key,
+                "placement_index": row.get("placement_index", index),
                 "endpoint": endpoint,
                 "kind": kind,
                 "shared_group": shared_group,
@@ -1457,6 +1590,9 @@ def validate_launch_admission(
         device_evidence.append(
             {
                 "device_id": record["device_id"],
+                "runtime_device_id": record["runtime_device_id"],
+                "device_key": record["device_key"],
+                "placement_index": record["placement_index"],
                 "endpoint": record["endpoint"],
                 "kind": record["kind"],
                 "shared_group": record["shared_group"],
