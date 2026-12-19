@@ -1,0 +1,4 @@
+# Restricted passwordless administrative control for Compute Kombinat.
+# Only the root-owned, argument-validated wrapper is authorized; the wrapper
+# accepts fixed subcommands and never runs arbitrary shell fragments.
+cursor ALL=(root) NOPASSWD: /usr/local/sbin/compute-kombinat-admin

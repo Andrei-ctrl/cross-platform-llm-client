@@ -1,0 +1,1150 @@
+#!/usr/bin/python3 -I
+"""Root-only administrative control for Compute Kombinat on andruserver.
+
+This script is installed root-owned (0755 root:root) and is the only command
+authorized by the narrow passwordless sudoers drop-in.  It never evaluates
+shell fragments from the caller and only performs fixed, validated operations.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+APPROVED_ROOT = Path("/opt/compute-kombinat/releases")
+ADMIN_DIR = APPROVED_ROOT / "admin"
+SYSTEMD_TEMPLATES = APPROVED_ROOT / "systemd-templates"
+TARGET_DIR = Path("/opt/compute-kombinat/application/cluster-dashboard")
+TARGET_PARENT = TARGET_DIR.parent
+BACKUP_ROOT = Path("/var/lib/compute-kombinat/backup")
+ENV_FILE = Path("/etc/compute-kombinat/compute-kombinat.env")
+CA_CERT = Path("/etc/compute-kombinat/tls/compute-kombinat-ca.crt")
+UPDATER = Path("/usr/local/sbin/compute-kombinat-update")
+RPC_SCRIPT = ADMIN_DIR / "configure-dashboard-secure-access"
+DEFAULT_SOURCE = Path("/home/cursor/src/cross-platform-llm-client")
+ALLOWED_SOURCE_ROOT = Path("/home/cursor/src")
+LLAMA_BIN = Path("/opt/compute-kombinat/bin/llama-cli")
+CLEAN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CURSOR_USER = "cursor"
+SERVICE_USER = "compute-kombinat"
+UNITS = {
+    "target": "compute-kombinat.target",
+    "dashboard": "compute-kombinat-dashboard.service",
+    "rpc": "compute-kombinat-rpc.service",
+}
+
+RELEASE_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}$")
+BACKUP_NAME_RE = re.compile(r"^cluster-dashboard-[0-9A-Za-z._-]+$")
+KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+SYSPATH_RE = re.compile(r"^=/[A-Za-z0-9_./,-]+$")
+ENDPOINT_CSV_RE = re.compile(r"^[A-Za-z0-9.,:\[\]-]+$")
+SERVICE_NAMES = ("compute-kombinat.target", "compute-kombinat-dashboard.service", "compute-kombinat-rpc.service")
+
+# Only keys used by the deployed Compute Kombinat services are mutable through
+# `config set`.  Dangerous runtime/interpreter injection variables (PATH,
+# LD_PRELOAD, PYTHONPATH, etc.) are intentionally not accepted.
+ALLOWED_ENV_KEYS = {
+    "COMPUTE_BUFFER_MIB",
+    "COMPUTE_KOMBINAT_ALLOW_TRUSTED_LAN_ADMIN",
+    "COMPUTE_KOMBINAT_AUTH_TOKEN",
+    "COMPUTE_KOMBINAT_AUTOLOAD_CONTEXT",
+    "COMPUTE_KOMBINAT_AUTOLOAD_DELAY",
+    "COMPUTE_KOMBINAT_AUTOLOAD_MODE",
+    "COMPUTE_KOMBINAT_AUTOLOAD_MODEL",
+    "COMPUTE_KOMBINAT_BIND_HOST",
+    "COMPUTE_KOMBINAT_CA_CERT",
+    "COMPUTE_KOMBINAT_DIAGNOSTICS_DIR",
+    "COMPUTE_KOMBINAT_HEALTH_TIMEOUT",
+    "COMPUTE_KOMBINAT_HEALTH_URL",
+    "COMPUTE_KOMBINAT_LAUNCH_PROFILE",
+    "COMPUTE_KOMBINAT_LINUX_MEMORY_RESERVE_MIB",
+    "COMPUTE_KOMBINAT_LOAD_TIMEOUT",
+    "COMPUTE_KOMBINAT_MDNS_DISCOVERY",
+    "COMPUTE_KOMBINAT_PORT",
+    "COMPUTE_KOMBINAT_SAFE_RUNTIME",
+    "COMPUTE_KOMBINAT_SAFE_TENSOR_SPLIT",
+    "COMPUTE_KOMBINAT_TLS_CERT",
+    "COMPUTE_KOMBINAT_TLS_KEY",
+    "COMPUTE_KOMBINAT_TRUSTED_NETWORKS",
+    "COMPUTE_KOMBINAT_WINDOWS_MEMORY_RESERVE_MIB",
+    "COORDINATOR_STATE_PATH",
+    "DEFAULT_RPC_HOP_MS",
+    "DEPLOYMENT_HISTORY_PATH",
+    "DIAGNOSTICS_DIR",
+    "GPU_SAFETY_MIB",
+    "LAN_PEERS",
+    "LAN_RPC_ENDPOINTS",
+    "LAUNCH_PROFILE",
+    "LLAMA_AUTO_RELOAD_MAX_BYTES",
+    "LLAMA_CLI",
+    "LLAMA_DEBUG",
+    "LLAMA_FLASH_ATTN",
+    "LLAMA_NO_WARMUP",
+    "LLAMA_RESTART_BACKOFF",
+    "LLAMA_RESTART_MAX",
+    "LLAMA_SERVER_HOST",
+    "LLAMA_SERVER_PORT",
+    "LOCAL_LLAMA_CLI",
+    "LOCAL_LLAMA_SERVER",
+    "LOAD_RETRIES",
+    "MEMORY_OVERHEAD_MIB",
+    "MODEL_PATH",
+    "MODELS_DIR",
+    "PC_ENDPOINT",
+    "PC_HOST",
+    "PC_NAME",
+    "PC_PROBE_PORT",
+    "PHONE_ENDPOINT",
+    "PHONE_HOST",
+    "PHONE_NAME",
+    "PHONE_PROBE_HOST",
+    "PHONE_PROBE_PORT",
+    "PHONE_SAFETY_MIB",
+    "PLACEMENT_MARGIN_MIB",
+    "RPC_BINARY",
+    "RPC_BIND",
+    "RPC_DEVICE_CSV",
+    "RPC_ENDPOINTS",
+    "RPC_OVERHEAD_MIB",
+    "RPC_PORT",
+    "RPC_THREADS",
+    "SCHEDULE_MODE",
+    "SERVER_ENDPOINT",
+    "SERVER_HOSTS",
+    "SERVER_NAME",
+    "SERVER_PROBE_HOST",
+    "SERVER_PROBE_PORT",
+    "SSH_HOST",
+    "TAILSCALE_BIN",
+    "TAILSCALE_RPC_ENDPOINTS",
+    "TRANSPORT_MODE",
+    "WORKER_REGISTRY_PATH",
+}
+SECRET_KEY_FRAGMENTS = ("TOKEN", "SECRET", "PASSWORD", "PRIVATE")
+
+EXCLUDED_DIR_NAMES = {
+    ".git",
+    ".ai-work",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "__pycache__",
+    "audit_current",
+    "backup",
+    "backups",
+    "data",
+    "logs",
+    "node_modules",
+}
+EXCLUDED_FILE_NAMES = {".DS_Store", ".env"}
+EXCLUDED_FILE_SUFFIXES = (
+    ".bak",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".log",
+    ".pyc",
+    ".pyo",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".swp",
+    ".tmp",
+    "~",
+)
+
+
+class AdminError(RuntimeError):
+    pass
+
+
+def die(message: str, code: int = 1) -> "None":
+    print(f"compute-kombinat-admin: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        "PATH": CLEAN_PATH,
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": "/root",
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run(
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    capture: bool = False,
+    timeout: int | None = None,
+    check: bool = False,
+    user: str | None = None,
+    group: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    kwargs: dict = {
+        "env": clean_env(env) if env is None else dict(env),
+        "text": True,
+        "timeout": timeout,
+    }
+    if capture:
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    if user is not None:
+        kwargs["user"] = user
+        if group is not None:
+            kwargs["group"] = group
+        kwargs["extra_groups"] = []
+        home = pwd.getpwnam(user).pw_dir if user != SERVICE_USER else "/var/lib/compute-kombinat"
+        env_copy = dict(kwargs["env"])
+        env_copy["HOME"] = home
+        kwargs["env"] = env_copy
+    result = subprocess.run(args, **kwargs)
+    if check and result.returncode != 0:
+        raise AdminError(f"command failed ({result.returncode}): {' '.join(args)}")
+    return result
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        die("must run as root (use: sudo /usr/local/sbin/compute-kombinat-admin ...)")
+
+
+def ensure_regular_root_path(path: Path, label: str, *, directory: bool = False) -> None:
+    if path.is_symlink():
+        raise AdminError(f"refusing symlink {label}: {path}")
+    st = path.stat()
+    if st.st_uid != 0:
+        raise AdminError(f"refusing non-root-owned {label}: {path}")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise AdminError(f"refusing group/world-writable {label}: {path}")
+    if directory and not stat.S_ISDIR(st.st_mode):
+        raise AdminError(f"{label} is not a directory: {path}")
+    if not directory and not stat.S_ISREG(st.st_mode):
+        raise AdminError(f"{label} is not a regular file: {path}")
+
+
+# ---------------------------------------------------------------------------
+# Release staging / deployment
+# ---------------------------------------------------------------------------
+
+
+def validate_release_id(release_id: str) -> str:
+    if not RELEASE_ID_RE.match(release_id or ""):
+        raise AdminError("invalid release id")
+    return release_id
+
+
+def resolve_worktree_source(raw: str | None) -> Path:
+    candidate = Path(raw) if raw else DEFAULT_SOURCE
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    try:
+        resolved = candidate.resolve(strict=True)
+        allowed = ALLOWED_SOURCE_ROOT.resolve(strict=True)
+    except OSError as exc:
+        raise AdminError(f"source path is not accessible: {candidate}: {exc}") from exc
+    if not resolved.is_dir():
+        raise AdminError(f"source is not a directory: {resolved}")
+    try:
+        resolved.relative_to(allowed)
+    except ValueError as exc:
+        raise AdminError(
+            f"source must resolve under {allowed}: {resolved}"
+        ) from exc
+    if resolved == allowed:
+        raise AdminError(f"refusing source root itself: {resolved}")
+    if resolved.stat().st_uid == 0:
+        raise AdminError(f"refusing root-owned source tree: {resolved}")
+    server = resolved / "cluster-dashboard" / "server.py"
+    if server.is_symlink() or not server.is_file():
+        raise AdminError(f"source is missing regular cluster-dashboard/server.py: {resolved}")
+    return resolved
+
+
+def excluded_entry(name: str, *, is_dir: bool) -> bool:
+    if is_dir:
+        return name in EXCLUDED_DIR_NAMES
+    if name in EXCLUDED_FILE_NAMES or name.startswith(".env."):
+        return True
+    return name.endswith(EXCLUDED_FILE_SUFFIXES)
+
+
+def _copy_tree_user(src_root: Path, src: Path, dst: Path) -> None:
+    """Copy one user-owned subtree as the unprivileged cursor user.
+
+    Only regular files, directories, and relative symlinks that stay inside the
+    source tree are copied.  Mutable state, caches, VCS metadata, logs and
+    secrets are filtered out.
+    """
+    for entry in sorted(os.scandir(src), key=lambda e: e.name):
+        name = entry.name
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise AdminError(f"cannot stat source entry {entry.path}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(entry.path)
+            if os.path.isabs(target):
+                raise AdminError(f"absolute symlink refused in source: {entry.path}")
+            link_parent = Path(entry.path).parent
+            resolved_target = (link_parent / target).resolve(strict=False)
+            try:
+                resolved_target.relative_to(src_root.resolve())
+            except ValueError as exc:
+                raise AdminError(f"symlink escapes source tree: {entry.path} -> {target}") from exc
+            os.symlink(target, dst / name)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if excluded_entry(name, is_dir=True):
+                continue
+            (dst / name).mkdir(mode=0o700)
+            _copy_tree_user(src_root, Path(entry.path), dst / name)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            raise AdminError(f"unsupported file type in source: {entry.path}")
+        if excluded_entry(name, is_dir=False):
+            continue
+        data_src = Path(entry.path)
+        out = dst / name
+        with open(data_src, "rb") as reader, open(out, "wb") as writer:
+            while True:
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                writer.write(chunk)
+        os.chmod(out, 0o700 if entry.stat(follow_symlinks=False).st_mode & 0o111 else 0o600)
+
+
+def _copy_candidate_as_cursor(source: Path, temp_release: Path) -> None:
+    user = pwd.getpwnam(CURSOR_USER)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setgroups([])
+            os.setgid(user.pw_gid)
+            os.setuid(user.pw_uid)
+            for component in ("cluster-dashboard", "music"):
+                src = source / component
+                if not src.exists():
+                    continue
+                if src.is_symlink() or not src.is_dir():
+                    raise AdminError(f"source component is not a directory: {src}")
+                dst = temp_release / component
+                dst.mkdir(mode=0o700)
+                _copy_tree_user(source.resolve(), src, dst)
+            os._exit(0)
+        except BaseException as exc:
+            try:
+                os.write(2, f"staging copy failed: {exc}\n".encode("utf-8", "replace"))
+            finally:
+                os._exit(1)
+    _, status = os.waitpid(pid, 0)
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise AdminError("source snapshot copy failed")
+
+
+def _validate_tree(root: Path, *, nested: bool = True) -> None:
+    root = root.resolve(strict=True)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in list(dirnames) + list(filenames):
+            path = base / name
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                target = os.readlink(path)
+                if os.path.isabs(target):
+                    raise AdminError(f"absolute symlink in release tree: {path}")
+                resolved = (path.parent / target).resolve(strict=False)
+                try:
+                    resolved.relative_to(root)
+                except ValueError as exc:
+                    raise AdminError(f"symlink escapes release tree: {path} -> {target}") from exc
+                if not resolved.is_file():
+                    raise AdminError(f"symlink target is not a regular file: {path} -> {target}")
+            elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise AdminError(f"unsupported file type in release tree: {path}")
+    base_dir = root / "cluster-dashboard" if nested else root
+    label = "staged release" if nested else "dashboard backup"
+    server = base_dir / "server.py"
+    rpc = base_dir / "rpc-start.sh"
+    if not server.is_file() or server.is_symlink():
+        raise AdminError(f"{label} is missing server.py")
+    if not rpc.is_file() or rpc.is_symlink():
+        raise AdminError(f"{label} is missing rpc-start.sh")
+
+
+def _ensure_runtime(temp_release: Path) -> None:
+    runtime = temp_release / "cluster-dashboard" / "runtime"
+    candidates = [runtime / "ggml-rpc-server-b13501", runtime / "ggml-rpc-server"]
+    if runtime.is_dir() and not runtime.is_symlink() and any(
+        (path.is_file() and not path.is_symlink() and (path.stat().st_mode & 0o111))
+        for path in candidates
+    ):
+        return
+    live_runtime = TARGET_DIR / "runtime"
+    if live_runtime.is_dir() and not live_runtime.is_symlink():
+        # Preserve the deployed RPC runtime when a fresh worktree does not
+        # carry the untracked runtime directory.
+        if runtime.exists():
+            shutil.rmtree(runtime, ignore_errors=True)
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(live_runtime, runtime, symlinks=True)
+        if any(
+            (path.is_file() and not path.is_symlink() and (path.stat().st_mode & 0o111))
+            for path in candidates
+        ):
+            return
+    raise AdminError("staged release has no executable RPC runtime binary")
+
+
+def _harden_tree(root: Path) -> None:
+    root = root.resolve(strict=True)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        os.lchown(dirpath, 0, 0)
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            os.lchown(path, 0, 0)
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                os.lchown(path, 0, 0)
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue
+            executable = bool(os.lstat(path).st_mode & 0o111)
+            os.chmod(path, 0o555 if executable else 0o444)
+        for name in dirnames:
+            path = Path(dirpath) / name
+            if not path.is_symlink():
+                os.chmod(path, 0o555)
+        os.chmod(dirpath, 0o555)
+
+
+def stage_release(source_arg: str | None = None) -> str:
+    source = resolve_worktree_source(source_arg)
+    ensure_regular_root_path(APPROVED_ROOT, "approved release root", directory=True)
+    now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    release_id = validate_release_id(f"{now}-{secrets.token_hex(4)}")
+    final_path = APPROVED_ROOT / release_id
+    if final_path.exists():
+        raise AdminError(f"release already exists: {release_id}")
+    temp_release = Path(tempfile.mkdtemp(prefix=".stage-", dir=str(APPROVED_ROOT)))
+    user = pwd.getpwnam(CURSOR_USER)
+    try:
+        os.chown(temp_release, user.pw_uid, user.pw_gid)
+        os.chmod(temp_release, 0o700)
+        _copy_candidate_as_cursor(source, temp_release)
+        os.chown(temp_release, 0, 0)
+        _ensure_runtime(temp_release)
+        _validate_tree(temp_release)
+        _harden_tree(temp_release)
+        os.chmod(temp_release, 0o555)
+        if final_path.exists():
+            raise AdminError(f"release appeared concurrently: {release_id}")
+        os.rename(temp_release, final_path)
+        temp_release = None  # type: ignore[assignment]
+        return release_id
+    finally:
+        if temp_release is not None:
+            shutil.rmtree(temp_release, ignore_errors=True)
+
+
+def list_release_ids() -> list[str]:
+    if not APPROVED_ROOT.is_dir():
+        return []
+    ids: list[str] = []
+    for entry in APPROVED_ROOT.iterdir():
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        if not RELEASE_ID_RE.match(entry.name):
+            continue
+        if not (entry / "cluster-dashboard" / "server.py").is_file():
+            continue
+        ids.append(entry.name)
+    return sorted(ids, reverse=True)
+
+
+def resolve_release(release_id: str | None) -> Path:
+    if release_id is None:
+        ids = list_release_ids()
+        if not ids:
+            raise AdminError("no staged releases found")
+        release_id = ids[0]
+    validate_release_id(release_id)
+    path = APPROVED_ROOT / release_id
+    if path.is_symlink() or not path.is_dir():
+        raise AdminError(f"staged release not found: {release_id}")
+    ensure_regular_root_path(path, "staged release", directory=True)
+    if not (path / "cluster-dashboard" / "server.py").is_file():
+        raise AdminError(f"staged release is incomplete: {release_id}")
+    return path
+
+
+def deploy_release(release_id: str | None = None) -> int:
+    release = resolve_release(release_id)
+    ensure_regular_root_path(APPROVED_ROOT, "approved release root", directory=True)
+    ensure_regular_root_path(SYSTEMD_TEMPLATES, "canonical systemd templates", directory=True)
+    ensure_regular_root_path(UPDATER, "updater")
+    env = {
+        "PATH": CLEAN_PATH,
+        "HOME": "/root",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "COMPUTE_KOMBINAT_SOURCE": str(release / "cluster-dashboard"),
+        "COMPUTE_KOMBINAT_APP_SOURCE": str(release),
+        "COMPUTE_KOMBINAT_SYSTEMD_SOURCE": str(SYSTEMD_TEMPLATES),
+        "COMPUTE_KOMBINAT_APPROVED_SOURCE_ROOT": str(APPROVED_ROOT),
+        # Existing installed binaries stay in /opt/compute-kombinat/bin; this
+        # path is deliberately absent so the updater skips copying a
+        # user-owned build tree.
+        "COMPUTE_KOMBINAT_LLAMA_BUILD": str(APPROVED_ROOT / ".no-llama-build"),
+    }
+    result = subprocess.run([str(UPDATER)], env=env)
+    return result.returncode
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+def validate_env_key(key: str) -> str:
+    if not KEY_RE.match(key or ""):
+        raise AdminError("invalid configuration key")
+    if key not in ALLOWED_ENV_KEYS:
+        raise AdminError(f"configuration key is not allowlisted: {key}")
+    return key
+
+
+def validate_env_value(value: str) -> str:
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise AdminError("configuration value must be a single line")
+    if len(value) > 4096:
+        raise AdminError("configuration value is too long")
+    return value
+
+
+def read_env_file() -> tuple[str, dict[str, str]]:
+    try:
+        text = ENV_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "", {}
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line or line.lstrip().startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key:
+            values[key] = value
+    return text, values
+
+
+def _rewrite_env_file(key: str | None, value: str | None) -> None:
+    """Atomically replace (value=str) or remove (value=None) one key."""
+    existing_text, _values = read_env_file()
+    lines = existing_text.splitlines()
+    output: list[str] = []
+    replaced = False
+    if key is not None:
+        for line in lines:
+            if not line.lstrip().startswith("#") and "=" in line:
+                candidate = line.split("=", 1)[0].strip()
+                if candidate == key:
+                    if not replaced and value is not None:
+                        output.append(f"{key}={value}")
+                        replaced = True
+                    continue
+            output.append(line)
+        if not replaced and value is not None:
+            output.append(f"{key}={value}")
+    else:
+        output = lines
+
+    # Keep a root-only backup before changing configuration.
+    if ENV_FILE.exists():
+        if BACKUP_ROOT.exists():
+            ensure_regular_root_path(BACKUP_ROOT, "backup root", directory=True)
+        else:
+            BACKUP_ROOT.mkdir(mode=0o750, parents=True)
+            os.chown(BACKUP_ROOT, 0, 0)
+            os.chmod(BACKUP_ROOT, 0o750)
+        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        target_backup = BACKUP_ROOT / f"compute-kombinat.env-{stamp}"
+        counter = 1
+        while target_backup.exists():
+            target_backup = BACKUP_ROOT / f"compute-kombinat.env-{stamp}-{counter}"
+            counter += 1
+        shutil.copyfile(ENV_FILE, target_backup)
+        os.chown(target_backup, 0, 0)
+        os.chmod(target_backup, 0o600)
+
+    ENV_FILE.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    service = pwd.getpwnam(SERVICE_USER)
+    fd, temp_name = tempfile.mkstemp(prefix=".env.", dir=str(ENV_FILE.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if output:
+                handle.write("\n".join(output) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chown(temp_name, 0, service.pw_gid)
+        os.chmod(temp_name, 0o640)
+        os.replace(temp_name, ENV_FILE)
+        temp_name = ""
+    finally:
+        if temp_name:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+
+
+def redact_env_value(key: str, value: str) -> str:
+    if any(fragment in key for fragment in SECRET_KEY_FRAGMENTS):
+        return "<redacted>"
+    return value
+
+
+def env_value_for_health() -> tuple[str, bool]:
+    text, values = read_env_file()
+    del text
+    use_tls = bool(values.get("COMPUTE_KOMBINAT_TLS_CERT", "").strip())
+    return values.get("COMPUTE_KOMBINAT_AUTH_TOKEN", ""), use_tls
+
+
+# ---------------------------------------------------------------------------
+# Health / services / RPC / validation
+# ---------------------------------------------------------------------------
+
+
+def health_url_and_token() -> tuple[str, str]:
+    _text, values = read_env_file()
+    token = values.get("COMPUTE_KOMBINAT_AUTH_TOKEN", "").strip()
+    use_tls = values.get("COMPUTE_KOMBINAT_TLS_CERT", "").strip().startswith("/")
+    url = "https://127.0.0.1:8787/api/state" if use_tls else "http://127.0.0.1:8787/api/state"
+    return url, token
+
+
+def health_request(timeout: int = 30) -> tuple[bool, str]:
+    url, token = health_url_and_token()
+    args = ["curl", "--fail", "--silent", "--show-error", "--max-time", str(timeout)]
+    if url.startswith("https://"):
+        if not CA_CERT.is_file() or not os.access(CA_CERT, os.R_OK):
+            return False, f"HTTPS health check requires readable CA certificate: {CA_CERT}"
+        args.extend(["--cacert", str(CA_CERT)])
+    if token:
+        args.extend(["--header", f"Authorization: Bearer {token}"])
+    args.append(url)
+    try:
+        result = subprocess.run(
+            args,
+            env=clean_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout + 5,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "health check timed out"
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return False, detail or f"curl exited {result.returncode}"
+    return True, result.stdout
+
+
+def wait_health(timeout_s: int = 30) -> tuple[bool, str]:
+    deadline = time.monotonic() + max(1, timeout_s)
+    last_detail = "not checked"
+    while time.monotonic() < deadline:
+        ok, detail = health_request(timeout=min(8, max(2, int(deadline - time.monotonic()))))
+        if ok:
+            return True, detail
+        last_detail = detail
+        time.sleep(0.75)
+    return False, last_detail
+
+
+def service_active(unit: str) -> bool:
+    return run(["systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+
+
+def print_status() -> int:
+    rc = 0
+    for name, unit in UNITS.items():
+        active = service_active(unit)
+        if not active:
+            rc = 1
+        print(f"{name}: {'active' if active else 'inactive'} ({unit})")
+    ok, detail = health_request(timeout=15)
+    if ok:
+        try:
+            payload = json.loads(detail)
+            llama = payload.get("llama") if isinstance(payload, dict) else {}
+            llama = llama if isinstance(llama, dict) else {}
+            print(
+                "health: ok"
+                f" llama_running={llama.get('running')} llama_healthy={llama.get('healthy')}"
+                f" model={llama.get('model')}"
+                f" placement={llama.get('placement_verification')}"
+                f" online={payload.get('online') if isinstance(payload, dict) else '?'}"
+            )
+        except (ValueError, TypeError):
+            print("health: ok")
+    else:
+        print(f"health: failed: {detail}")
+        rc = 1
+    return rc
+
+
+def require_lines(raw: str | None) -> int:
+    if raw is None:
+        return 100
+    if not raw.isdigit():
+        raise AdminError("line count must be an integer")
+    value = int(raw)
+    if value < 1 or value > 1000:
+        raise AdminError("line count must be between 1 and 1000")
+    return value
+
+
+def print_logs(service: str, lines_arg: str | None) -> int:
+    if service not in {"dashboard", "rpc"}:
+        raise AdminError("logs service must be dashboard or rpc")
+    lines = require_lines(lines_arg)
+    unit = UNITS[service]
+    if service == "rpc":
+        log_path = Path("/var/lib/compute-kombinat/rpc-start.log")
+        if log_path.is_file():
+            with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+                tail = handle.read().splitlines()[-lines:]
+            print("\n".join(tail))
+            return 0
+    result = subprocess.run(
+        ["journalctl", "-u", unit, "-n", str(lines), "--no-pager"],
+        env=clean_env(),
+        text=True,
+    )
+    return result.returncode
+
+
+def restart_service(name: str) -> int:
+    if name not in UNITS:
+        raise AdminError("restart target must be target, dashboard or rpc")
+    unit = UNITS[name]
+    result = subprocess.run(["systemctl", "restart", unit], env=clean_env(), text=True)
+    if result.returncode != 0:
+        return result.returncode
+    if name in {"target", "dashboard"}:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if service_active(unit):
+                ok, _detail = health_request(timeout=5)
+                if ok:
+                    print(f"{name} restarted and healthy")
+                    return 0
+            time.sleep(0.75)
+        print(f"{name} restarted but health check did not become ready", file=sys.stderr)
+        return 1
+    print(f"{name} restarted")
+    return 0
+
+
+def rpc_probe() -> int:
+    _text, values = read_env_file()
+    endpoints = (
+        values.get("LAN_RPC_ENDPOINTS")
+        or values.get("RPC_ENDPOINTS")
+        or "192.168.1.3:50052,127.0.0.1:50053"
+    ).strip()
+    if not endpoints or len(endpoints) > 512 or not ENDPOINT_CSV_RE.match(endpoints):
+        raise AdminError("configured RPC endpoints contain unsupported characters")
+    if not LLAMA_BIN.is_file() or not os.access(LLAMA_BIN, os.X_OK):
+        raise AdminError(f"llama-cli is missing or not executable: {LLAMA_BIN}")
+    env = {
+        "PATH": CLEAN_PATH,
+        "HOME": "/var/lib/compute-kombinat",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "LD_LIBRARY_PATH": "/opt/compute-kombinat/bin",
+    }
+    try:
+        result = subprocess.run(
+            [str(LLAMA_BIN), "--rpc", endpoints, "--list-devices", "--verbose"],
+            env=env,
+            user=SERVICE_USER,
+            group=SERVICE_USER,
+            extra_groups=[],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        print("RPC probe timed out after 30s", file=sys.stderr)
+        return 124
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return result.returncode
+
+
+def rpc_command(args: list[str]) -> int:
+    if not args:
+        raise AdminError("usage: rpc {status|start|stop|restart|probe|logs [N]}")
+    action = args[0]
+    if action == "status":
+        active = service_active(UNITS["rpc"])
+        print(f"rpc: {'active' if active else 'inactive'} ({UNITS['rpc']})")
+        result = subprocess.run(
+            ["systemctl", "show", UNITS["rpc"], "-p", "MainPID", "-p", "ActiveEnterTimestamp", "--no-pager"],
+            env=clean_env(),
+            text=True,
+        )
+        return 0 if active and result.returncode == 0 else 1
+    if action == "start":
+        return subprocess.run(["systemctl", "start", UNITS["rpc"]], env=clean_env()).returncode
+    if action == "stop":
+        return subprocess.run(["systemctl", "stop", UNITS["rpc"]], env=clean_env()).returncode
+    if action == "restart":
+        return restart_service("target")
+    if action == "probe":
+        return rpc_probe()
+    if action == "logs":
+        return print_logs("rpc", args[1] if len(args) > 1 else None)
+    raise AdminError("usage: rpc {status|start|stop|restart|probe|logs [N]}")
+
+
+def validate_runtime(args: list[str]) -> int:
+    skip_probe = False
+    for arg in args:
+        if arg == "--skip-rpc-probe":
+            skip_probe = True
+        else:
+            raise AdminError("usage: validate [--skip-rpc-probe]")
+    rc = 0
+    for name, unit in (("rpc", UNITS["rpc"]), ("dashboard", UNITS["dashboard"])):
+        if not service_active(unit):
+            print(f"{name} service is not active", file=sys.stderr)
+            rc = 1
+    ok, detail = health_request(timeout=20)
+    if not ok:
+        print(f"health check failed: {detail}", file=sys.stderr)
+        return 1
+    try:
+        payload = json.loads(detail)
+        if isinstance(payload, dict):
+            llama = payload.get("llama") if isinstance(payload.get("llama"), dict) else {}
+            print(
+                "state:"
+                f" online={payload.get('online')}"
+                f" workers_up={payload.get('workers_up')}"
+                f" total_machines={payload.get('total_machines')}"
+                f" llama_running={llama.get('running')}"
+                f" llama_healthy={llama.get('healthy')}"
+                f" placement={llama.get('placement_verification')}"
+            )
+    except (ValueError, TypeError):
+        print("state: valid response")
+    if not skip_probe:
+        probe_rc = rpc_probe()
+        if probe_rc != 0:
+            rc = 1
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Backup / rollback
+# ---------------------------------------------------------------------------
+
+
+def list_backup_names() -> list[str]:
+    if not BACKUP_ROOT.is_dir():
+        return []
+    names = []
+    for entry in BACKUP_ROOT.iterdir():
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        if BACKUP_NAME_RE.match(entry.name):
+            names.append(entry.name)
+    return sorted(names, reverse=True)
+
+
+def resolve_backup(name: str | None) -> Path:
+    if name in (None, "", "latest"):
+        names = list_backup_names()
+        if not names:
+            raise AdminError("no dashboard backups found")
+        name = names[0]
+    if not BACKUP_NAME_RE.match(name):
+        raise AdminError("invalid backup name")
+    path = BACKUP_ROOT / name
+    if path.is_symlink() or not path.is_dir():
+        raise AdminError(f"backup not found: {name}")
+    ensure_regular_root_path(path, "backup directory", directory=True)
+    if not (path / "server.py").is_file():
+        raise AdminError(f"backup is missing server.py: {name}")
+    return path
+
+
+def rollback(args: list[str]) -> int:
+    if len(args) > 1:
+        raise AdminError("usage: rollback [BACKUP_NAME|latest]")
+    backup = resolve_backup(args[0] if args else "latest")
+    temp = Path(tempfile.mkdtemp(prefix=".cluster-dashboard.rollback.", dir=str(TARGET_PARENT)))
+    previous = TARGET_PARENT / f".cluster-dashboard.previous.{os.getpid()}"
+    swapped = False
+    try:
+        shutil.copytree(backup, temp / "tree", symlinks=True)
+        new_tree = temp / "tree"
+        _validate_tree(new_tree, nested=False)
+        _harden_tree(new_tree)
+        os.chmod(new_tree, 0o555)
+        try:
+            new_tree.relative_to(temp)
+        except ValueError:
+            pass
+        # Move the hardened tree out of the temp container, then swap.
+        staged = TARGET_PARENT / f".cluster-dashboard.restore.{os.getpid()}"
+        if staged.exists():
+            shutil.rmtree(staged, ignore_errors=True)
+        os.rename(new_tree, staged)
+        if TARGET_DIR.exists() or TARGET_DIR.is_symlink():
+            os.rename(TARGET_DIR, previous)
+        os.rename(staged, TARGET_DIR)
+        swapped = True
+        restart_rc = subprocess.run(
+            ["systemctl", "restart", UNITS["target"]], env=clean_env()
+        ).returncode
+        if restart_rc == 0:
+            ok, detail = wait_health(30)
+        else:
+            ok, detail = False, f"systemctl restart failed ({restart_rc})"
+        if not ok:
+            # Restore the previous live tree before returning an error.
+            if previous.exists():
+                failed = TARGET_PARENT / f".cluster-dashboard.failed.{os.getpid()}"
+                if TARGET_DIR.exists():
+                    os.rename(TARGET_DIR, failed)
+                os.rename(previous, TARGET_DIR)
+                swapped = False
+                shutil.rmtree(failed, ignore_errors=True)
+                subprocess.run(["systemctl", "restart", UNITS["target"]], env=clean_env())
+            print(f"rollback failed health check: {detail}", file=sys.stderr)
+            return 1
+        if previous.exists():
+            shutil.rmtree(previous, ignore_errors=True)
+        print(f"rolled back to backup: {backup.name}")
+        return 0
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+        if not swapped and previous.exists() and not TARGET_DIR.exists():
+            try:
+                os.rename(previous, TARGET_DIR)
+            except OSError:
+                pass
+
+
+def backups_command() -> int:
+    for name in list_backup_names():
+        print(name)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Command dispatch / help
+# ---------------------------------------------------------------------------
+
+
+def usage() -> str:
+    return """usage: compute-kombinat-admin <command> [args]
+
+Commands:
+  stage [--source DIR]              Snapshot a cursor worktree into an immutable release
+  releases                          List staged releases (newest first)
+  deploy [RELEASE_ID]               Deploy a staged release (default: newest)
+  publish [--source DIR]            Stage the worktree, then deploy it
+  backups                           List dashboard backups
+  rollback [BACKUP_NAME|latest]     Restore a dashboard backup and verify health
+  restart {target|dashboard|rpc}    Restart a fixed Compute Kombinat unit
+  status                            Show unit and API health status
+  health                            Run the authenticated HTTPS health check
+  logs {dashboard|rpc} [LINES]      Show recent service logs
+  rpc {status|start|stop|restart|probe|logs [N]}
+  config list
+  config get KEY
+  config set KEY VALUE [--restart]
+  config unset KEY [--restart]
+  validate [--skip-rpc-probe]       Check services, API state, and RPC enumeration
+  secure-access                     Re-apply reviewed TLS/firewall/backup hardening
+  version
+"""
+
+
+def handle_config(args: list[str]) -> int:
+    if not args:
+        raise AdminError("usage: config {list|get KEY|set KEY VALUE [--restart]|unset KEY [--restart]}")
+    action = args[0]
+    if action == "list":
+        if len(args) != 1:
+            raise AdminError("usage: config list")
+        _text, values = read_env_file()
+        for key in sorted(values):
+            if key not in ALLOWED_ENV_KEYS:
+                continue
+            print(f"{key}={redact_env_value(key, values[key])}")
+        return 0
+    if action == "get":
+        if len(args) != 2:
+            raise AdminError("usage: config get KEY")
+        key = validate_env_key(args[1])
+        _text, values = read_env_file()
+        if key not in values:
+            return 1
+        print(redact_env_value(key, values[key]))
+        return 0
+    if action == "set":
+        restart = False
+        rest = list(args[1:])
+        if rest and rest[-1] == "--restart":
+            restart = True
+            rest.pop()
+        if len(rest) != 2:
+            raise AdminError("usage: config set KEY VALUE [--restart]")
+        key = validate_env_key(rest[0])
+        value = validate_env_value(rest[1])
+        _rewrite_env_file(key, value)
+        print(f"updated {key}")
+        if restart:
+            return restart_service("target")
+        return 0
+    if action == "unset":
+        restart = False
+        rest = list(args[1:])
+        if rest and rest[-1] == "--restart":
+            restart = True
+            rest.pop()
+        if len(rest) != 1:
+            raise AdminError("usage: config unset KEY [--restart]")
+        key = validate_env_key(rest[0])
+        _rewrite_env_file(key, None)
+        print(f"removed {key}")
+        if restart:
+            return restart_service("target")
+        return 0
+    raise AdminError("usage: config {list|get|set|unset}")
+
+
+def handle_stage_args(args: list[str]) -> str | None:
+    source = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--source":
+            if index + 1 >= len(args):
+                raise AdminError("--source requires a directory")
+            source = args[index + 1]
+            index += 2
+        else:
+            raise AdminError(f"unexpected stage argument: {arg}")
+    return source
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {"-h", "--help", "help"}:
+        print(usage(), end="")
+        return 0
+    command = argv[0]
+    args = argv[1:]
+    if command == "version":
+        print("compute-kombinat-admin 1")
+        return 0
+    require_root()
+    if command == "stage":
+        release_id = stage_release(handle_stage_args(args))
+        print(release_id)
+        return 0
+    if command == "releases":
+        if args:
+            raise AdminError("usage: releases")
+        for release_id in list_release_ids():
+            print(release_id)
+        return 0
+    if command == "deploy":
+        if len(args) > 1:
+            raise AdminError("usage: deploy [RELEASE_ID]")
+        return deploy_release(args[0] if args else None)
+    if command == "publish":
+        source = handle_stage_args(args)
+        release_id = stage_release(source)
+        print(f"staged release: {release_id}")
+        rc = deploy_release(release_id)
+        if rc == 0:
+            print(f"deployed release: {release_id}")
+        return rc
+    if command == "backups":
+        if args:
+            raise AdminError("usage: backups")
+        return backups_command()
+    if command == "rollback":
+        return rollback(args)
+    if command == "restart":
+        if len(args) != 1:
+            raise AdminError("usage: restart {target|dashboard|rpc}")
+        return restart_service(args[0])
+    if command == "status":
+        if args:
+            raise AdminError("usage: status")
+        return print_status()
+    if command == "health":
+        if args:
+            raise AdminError("usage: health")
+        ok, detail = health_request(timeout=20)
+        if not ok:
+            print(f"health check failed: {detail}", file=sys.stderr)
+            return 1
+        print("healthy")
+        return 0
+    if command == "logs":
+        if not args:
+            raise AdminError("usage: logs {dashboard|rpc} [LINES]")
+        return print_logs(args[0], args[1] if len(args) > 1 else None)
+    if command == "rpc":
+        return rpc_command(args)
+    if command == "config":
+        return handle_config(args)
+    if command == "validate":
+        return validate_runtime(args)
+    if command == "secure-access":
+        if args:
+            raise AdminError("usage: secure-access")
+        ensure_regular_root_path(RPC_SCRIPT, "secure-access script")
+        result = subprocess.run(["sh", str(RPC_SCRIPT)], env=clean_env())
+        return result.returncode
+    raise AdminError(f"unknown command: {command}")
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except AdminError as exc:
+        die(str(exc))
+    except KeyboardInterrupt:
+        die("interrupted", 130)
