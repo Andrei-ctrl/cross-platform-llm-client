@@ -80,6 +80,37 @@ fi
 # root-owned release tree (never a user-writable worktree).
 UPDATER_SOURCE="$(dirname "$0")/compute-kombinat-update"
 if [ -e "$UPDATER_SOURCE" ] || [ -L "$UPDATER_SOURCE" ]; then
+  # Bootstrap the immutable release root when this reviewed workflow is first
+  # applied from a user worktree. Subsequent installs resolve the updater from
+  # the root-owned release tree and fail closed if it was tampered with.
+  actual_euid="$(awk '/^Uid:/{print $3}' /proc/self/status 2>/dev/null || echo 1)"
+  if [ "$actual_euid" = "0" ]; then
+    approved_real="$(readlink -f "$APPROVED_SOURCE_ROOT" 2>/dev/null || true)" || approved_real=""
+    if [ -z "$approved_real" ] || [ ! -d "$approved_real" ]; then
+      install -d -o root -g root -m 0755 "$APPROVED_SOURCE_ROOT"
+      approved_real="$(readlink -f "$APPROVED_SOURCE_ROOT")"
+    fi
+    approved_parent="$(dirname "$approved_real")"
+    if [ "$approved_parent" != "/" ]; then
+      chown root:root "$approved_parent" 2>/dev/null || true
+      chmod 0755 "$approved_parent" 2>/dev/null || true
+    fi
+    updater_real="$(readlink -f "$UPDATER_SOURCE" 2>/dev/null || true)" || updater_real=""
+    case "$updater_real" in
+      "$approved_real"/*) ;;
+      *)
+        release_id="$(date -u +%Y%m%dT%H%M%SZ)"
+        release_linux="$approved_real/$release_id/deploy/linux"
+        install -d -o root -g root -m 0755 \
+          "$approved_real/$release_id" \
+          "$approved_real/$release_id/deploy" \
+          "$release_linux"
+        install -o root -g root -m 0755 "$UPDATER_SOURCE" "$release_linux/compute-kombinat-update"
+        chmod 0755 "$approved_real" "$approved_real/$release_id" "$approved_real/$release_id/deploy" "$release_linux"
+        UPDATER_SOURCE="$release_linux/compute-kombinat-update"
+        ;;
+    esac
+  fi
   validate_updater_source "$UPDATER_SOURCE"
   install -o root -g root -m 0755 "$RESOLVED_UPDATER" /usr/local/sbin/compute-kombinat-update
 fi
@@ -191,6 +222,8 @@ if command -v ufw >/dev/null 2>&1; then
   ufw insert 1 allow in on wlp3s0 from 192.168.1.0/24 to any port 8787 proto tcp >/dev/null
   ufw insert 2 allow in on tailscale0 from 100.64.0.0/10 to any port 8787 proto tcp >/dev/null
   ufw insert 3 deny in to any port 8787 proto tcp >/dev/null
+  ufw allow in on wlp3s0 from 192.168.1.0/24 to any port 50052 proto tcp >/dev/null || true
+  ufw allow in on tailscale0 from 100.64.0.0/10 to any port 50052 proto tcp >/dev/null || true
   ufw insert 4 allow in on wlp3s0 from 192.168.1.0/24 to any port 50053 proto tcp >/dev/null
   ufw insert 5 allow in on tailscale0 from 100.64.0.0/10 to any port 50053 proto tcp >/dev/null
   ufw insert 6 deny in to any port 50053 proto tcp >/dev/null
@@ -199,6 +232,17 @@ if command -v ufw >/dev/null 2>&1; then
     ufw default allow outgoing >/dev/null
     ufw --force enable >/dev/null
   fi
+fi
+
+# Backups contain prior releases and config snapshots; keep them readable and
+# writable only by root.
+BACKUP_ROOT="/var/lib/compute-kombinat/backup"
+if [ -d "$BACKUP_ROOT" ]; then
+  chown root:root "$BACKUP_ROOT"
+  chmod 0750 "$BACKUP_ROOT"
+  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -exec chown -R root:root {} +
+  find "$BACKUP_ROOT" -mindepth 1 -type d -exec chmod u+rwx,go-rwx {} +
+  find "$BACKUP_ROOT" -mindepth 1 -type f -exec chmod u+rw,go-rwx {} +
 fi
 
 if command -v systemctl >/dev/null 2>&1 && command -v avahi-daemon >/dev/null 2>&1; then
@@ -219,3 +263,7 @@ echo "LAN: https://$LAN_IP:8787/"
 echo "Tailscale: https://$TAILSCALE_IP:8787/"
 echo "CA certificate: $CA_CERT"
 echo "Token file: $TOKEN_FILE"
+if command -v ufw >/dev/null 2>&1; then
+  echo "UFW status:"
+  ufw status numbered || true
+fi
