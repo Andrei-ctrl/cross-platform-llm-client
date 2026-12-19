@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import windows_worker_agent as agent
 
@@ -53,6 +54,47 @@ class WorkerAgentTests(unittest.TestCase):
             metrics = agent.collect_metrics(self.config(pause))
         self.assertTrue(metrics["paused"])
         self.assertEqual(metrics["memory_reserve_mib"], 4096)
+        for key, value in metrics.items():
+            self.assertIsInstance(value, (int, float), key)
+            self.assertNotIsInstance(value, bool, key)
+
+    def test_collect_metrics_reports_total_available_reserve_when_mocked(self):
+        config = agent.AgentConfig(
+            "http://linux:8787",
+            "desktop",
+            "192.168.1.3:50052",
+            "100.96.224.9:50052",
+            "192.168.1.3:50052",
+            reserve_ram_gib=2.5,
+        )
+        with (
+            mock.patch.object(agent, "available_memory_mib", return_value=7000),
+            mock.patch.object(agent, "total_memory_mib", return_value=16384),
+            mock.patch.object(agent.os, "cpu_count", return_value=16),
+        ):
+            metrics = agent.collect_metrics(config)
+        self.assertEqual(metrics["memory_available_mib"], 7000)
+        self.assertEqual(metrics["memory_total_mib"], 16384)
+        self.assertEqual(metrics["memory_reserve_mib"], 2560)
+        self.assertEqual(metrics["cpu_count"], 16)
+        self.assertEqual(metrics["paused"], 0)
+        for key, value in metrics.items():
+            self.assertIsInstance(value, (int, float), key)
+            self.assertNotIsInstance(value, bool, key)
+
+    def test_collect_metrics_omits_unknown_windows_values(self):
+        config = self.config()
+        with (
+            mock.patch.object(agent, "available_memory_mib", return_value=None),
+            mock.patch.object(agent, "total_memory_mib", return_value=None),
+            mock.patch.object(agent.os, "cpu_count", return_value=None),
+        ):
+            metrics = agent.collect_metrics(config)
+        self.assertEqual(metrics["memory_reserve_mib"], 4096)
+        self.assertIn("paused", metrics)
+        self.assertNotIn("memory_available_mib", metrics)
+        self.assertNotIn("memory_total_mib", metrics)
+        self.assertNotIn("cpu_count", metrics)
         for key, value in metrics.items():
             self.assertIsInstance(value, (int, float), key)
             self.assertNotIsInstance(value, bool, key)

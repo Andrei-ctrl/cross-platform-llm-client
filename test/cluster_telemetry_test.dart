@@ -12,6 +12,8 @@ void main() {
     throttled: true,
     cpuCount: 8,
     id: 'worker-1',
+    rpcProtocol: '7.0.0',
+    workerProtocolVersion: '7.0.0',
   );
 
   test('telemetry metrics are numeric-only measured values', () {
@@ -80,7 +82,18 @@ void main() {
     expect(payload['endpoints'], {'lan': '192.168.1.17:50052'});
     expect(payload['rpc_endpoint'], '192.168.1.17:50052');
     expect(payload['registration_token'], 'registration-secret');
-    expect((payload['capabilities'] as Map)['target'], isFalse);
+    final capabilities = payload['capabilities'] as Map;
+    expect(capabilities['target'], isFalse);
+    expect(capabilities['rpc_protocol'], '7.0.0');
+    expect(capabilities['worker_protocol_version'], '7.0.0');
+    expect(capabilities['expected_rpc_protocol'], '12.0.0');
+    expect(capabilities['rpc'], isFalse);
+    expect(capabilities['rpc_compatible'], isFalse);
+    expect(capabilities['protocol_match'], isFalse);
+    expect(capabilities['target_deployable'], isFalse);
+    expect(capabilities['qualification_state'],
+        'protocol_mismatch_requires_runtime_rebuild');
+    expect(payload['target_deployable'], isFalse);
 
     final noToken = buildClusterRegisterPayload(
       deviceId: 'worker-1',
@@ -90,6 +103,60 @@ void main() {
     );
     expect(noToken.containsKey('registration_token'), isFalse);
     expect(noToken['name'], 'worker-1');
+    expect((noToken['capabilities'] as Map)['target'], isFalse);
+  });
+
+  test('matching rpc protocol enables deployability but target stays off', () {
+    final payload = buildClusterRegisterPayload(
+      deviceId: 'worker-1',
+      platform: 'android',
+      name: 'Pixel 8',
+      endpoint: '192.168.1.17:50052',
+      workerProtocol: 'rpc12',
+      expectedProtocol: '12.0.0',
+    );
+    final capabilities = payload['capabilities'] as Map;
+    expect(capabilities['rpc_protocol'], '12.0.0');
+    expect(capabilities['expected_rpc_protocol'], '12.0.0');
+    expect(capabilities['rpc'], isTrue);
+    expect(capabilities['rpc_compatible'], isTrue);
+    expect(capabilities['target'], isFalse);
+    expect(capabilities['target_deployable'], isTrue);
+    expect(capabilities['qualified'], isFalse);
+    expect(capabilities['qualification_state'],
+        'protocol_match_pending_hardware_qualification');
+  });
+
+  test('rpc protocol parsing and compatibility mirror ggml handshake', () {
+    expect(parseClusterRpcProtocol('rpc7'), [7, 0, 0]);
+    expect(parseClusterRpcProtocol('12'), [12, 0, 0]);
+    expect(parseClusterRpcProtocol('v12.1.3'), [12, 1, 3]);
+    expect(parseClusterRpcProtocol(''), isNull);
+    expect(parseClusterRpcProtocol('rpc7.x'), isNull);
+    expect(normalizeClusterRpcProtocol('rpc7'), '7.0.0');
+    expect(normalizeClusterRpcProtocol('12.0'), '12.0.0');
+    expect(normalizeClusterRpcProtocol('bogus'), isNull);
+    expect(clusterRpcProtocolCompatible('7.0.0', '12.0.0'), isFalse);
+    expect(clusterRpcProtocolCompatible('12.0.0', '12.0.0'), isTrue);
+    expect(clusterRpcProtocolCompatible('12.0.9', '12.0.0'), isTrue);
+    expect(clusterRpcProtocolCompatible('12.1.0', '12.0.0'), isFalse);
+    expect(clusterRpcProtocolCompatible('13.0.0', '12.0.0'), isFalse);
+    expect(clusterRpcProtocolCompatible('bogus', '12.0.0'), isFalse);
+    expect(
+      clusterRpcProtocolMismatchMessage(
+        workerProtocol: '7.0.0',
+        expectedProtocol: '12.0.0',
+      ),
+      contains('llama.cpp b13501'),
+    );
+  });
+
+  test('worker status copyWith preserves rpc protocol metadata', () {
+    final updated = status.copyWith(heldMb: 1024);
+    expect(updated.rpcProtocol, '7.0.0');
+    expect(updated.workerProtocolVersion, '7.0.0');
+    expect(updated.heldMb, 1024);
+    expect(updated.throttled, isTrue);
   });
 
   test('proc parsers read measured values only', () {

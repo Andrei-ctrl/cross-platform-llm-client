@@ -13,6 +13,15 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
     private var bandwidth = 0.0
     private var error: String?
 
+    /// llama.cpp/ggml RPC wire protocol compiled into the vendored worker
+    /// library (scripts/build_llama_ios.sh builds from the Android plugin's
+    /// llama.cpp tree, whose ggml/include/ggml-rpc.h is currently 7.0.0).
+    /// Update after rebuilding/packaging llama.cpp b13501 (12.0.0) and
+    /// requalifying on hardware; until then this phone is candidate-only.
+    static let rpcProtocol = "7.0.0"
+    static let workerProtocolVersion = "7.0.0"
+    static let rpcProtocolTag = "rpc7"
+
     init(messenger: FlutterBinaryMessenger) {
         channel = FlutterMethodChannel(name: "llama_flutter_android/cluster", binaryMessenger: messenger)
         super.init()
@@ -55,6 +64,8 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
                 "cpuCount": Self.cpuCount(),
                 "bandwidth": bandwidth,
                 "id": Self.workerId,
+                "rpcProtocol": Self.rpcProtocol,
+                "workerProtocolVersion": Self.workerProtocolVersion,
             ]
             if let error = error { status["error"] = error }
             if running, let peer = LlamaClusterWorker.connectedPeer() { status["peer"] = peer }
@@ -131,7 +142,10 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
             "total": Data("\(Self.totalMemoryMb())".utf8),
             "bw": Data(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), bandwidth).utf8),
             "model": Data(UIDevice.current.model.utf8),
-            "v": Data("rpc7".utf8),
+            "v": Data(Self.rpcProtocolTag.utf8),
+            // DNS-SD TXT keys are limited to 9 chars; `proto` carries the
+            // full RPC x.y.z version (e.g. 7.0.0) while `v` stays legacy rpc7.
+            "proto": Data(Self.rpcProtocol.utf8),
             "id": Data(Self.workerId.utf8),
         ]
         service.setTXTRecord(NetService.data(fromTXTRecord: txt))

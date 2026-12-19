@@ -60,6 +60,10 @@ class FakeHandler:
         self._send = lambda code, payload, content_type, extra_headers=None: self.responses.append(
             (code, payload, content_type, extra_headers)
         )
+        self.send_response = mock.Mock()
+        self.send_header = mock.Mock()
+        self.end_headers = mock.Mock()
+        self.wfile = io.BytesIO()
 
 
 class BenchmarkApiTests(unittest.TestCase):
@@ -166,6 +170,78 @@ class SecuritySessionApiTests(unittest.TestCase):
         code, payload, _ctype, _headers = fake.responses[0]
         self.assertEqual(code, 401)
         self.assertIn("authorization", payload["error"])
+        self.assertTrue(payload["admin_required"])
+        self.assertTrue(payload["auth_required"])
+        self.assertEqual(payload["login_url"], "/login")
+        self.assertFalse(payload["ok"])
+
+    def test_session_remember_sets_max_age_and_uses_longer_ttl(self):
+        body = b'{"token":"secret","remember":true}'
+        fake = FakeHandler("/api/auth/session", body, client_ip="192.168.1.42")
+        fake.headers.update({"Origin": "https://192.168.1.14:8787", "Host": "192.168.1.14:8787"})
+        with (
+            mock.patch.object(server, "HOST", "0.0.0.0"),
+            mock.patch.object(server, "AUTH_TOKEN", "secret"),
+            mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
+            mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
+            mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+            mock.patch.object(server, "issue_session", return_value="remembered-session") as issue,
+        ):
+            server.Handler.do_POST(fake)
+        code, payload, _ctype, headers = fake.responses[0]
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["auth"]["admin"])
+        self.assertEqual(issue.call_args.kwargs["ttl_seconds"], 7 * 24 * 60 * 60)
+        cookie = headers["Set-Cookie"]
+        self.assertIn("compute_kombinat_session=remembered-session", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertIn("Secure", cookie)
+        self.assertIn(f"Max-Age={7 * 24 * 60 * 60}", cookie)
+
+    def test_get_session_status_distinguishes_viewer_and_admin(self):
+        headers = {
+            "Host": "192.168.1.14:8787",
+            "Origin": "https://192.168.1.14:8787",
+        }
+        viewer = FakeHandler("/api/auth/session", client_ip="192.168.1.42")
+        viewer.headers = dict(headers)
+        admin = FakeHandler("/api/auth/session", client_ip="192.168.1.42")
+        admin.headers = {**headers, "Authorization": "Bearer secret"}
+        with (
+            mock.patch.object(server, "HOST", "0.0.0.0"),
+            mock.patch.object(server, "AUTH_TOKEN", "secret"),
+            mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
+            mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
+            mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+        ):
+            server.Handler.do_GET(viewer)
+            server.Handler.do_GET(admin)
+        code, payload, _ctype, _headers = viewer.responses[0]
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["auth"]["viewer"])
+        self.assertFalse(payload["auth"]["admin"])
+        self.assertEqual(payload["auth"]["role"], "viewer")
+        code, payload, _ctype, _headers = admin.responses[0]
+        self.assertEqual(code, 200)
+        self.assertTrue(payload["auth"]["admin"])
+        self.assertEqual(payload["auth"]["role"], "administrator")
+
+    def test_login_page_posts_remember_flag_to_session_endpoint(self):
+        fake = FakeHandler("/login", client_ip="192.168.1.42")
+        with (
+            mock.patch.object(server, "HOST", "0.0.0.0"),
+            mock.patch.object(server, "AUTH_TOKEN", "secret"),
+            mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
+            mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
+            mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+        ):
+            server.Handler.do_GET(fake)
+        code, html, _ctype, _headers = fake.responses[0]
+        self.assertEqual(code, 200)
+        self.assertIn("Remember this workstation", html)
+        self.assertIn("remember:remember.checked", html)
+        self.assertIn("/api/auth/session", html)
 
 
 class CancelJobTests(unittest.TestCase):

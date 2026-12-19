@@ -649,6 +649,7 @@ class LoadLifecycle:
                 "failure": self.failure,
                 "progress": progress,
                 "progress_pct": None if progress is None else round(progress * 100, 1),
+                "progress_percent": None if progress is None else round(progress * 100, 1),
                 "transitions": [dict(item) for item in self.transitions],
             }
         )
@@ -890,6 +891,169 @@ def infer_stage(
     return None
 
 
+def _first_timestamp_value(
+    sources: Iterable[Mapping[str, Any]], keys: tuple[str, ...]
+) -> float | None:
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for key in keys:
+            if key not in source or source.get(key) is None:
+                continue
+            parsed = _parse_timestamp(source.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _first_numeric_value(
+    sources: Iterable[Mapping[str, Any]],
+    keys: tuple[str, ...],
+    *,
+    minimum: float | None = None,
+) -> float | None:
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for key in keys:
+            value = source.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if numeric != numeric:  # NaN
+                continue
+            if minimum is not None and numeric < minimum:
+                continue
+            return numeric
+    return None
+
+
+def _first_present(
+    sources: Iterable[Mapping[str, Any]], keys: tuple[str, ...]
+) -> tuple[bool, Any]:
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for key in keys:
+            if key in source:
+                return True, source.get(key)
+    return False, None
+
+
+def _timeout_value(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if numeric != numeric or numeric <= 0:
+        return None
+    return numeric
+
+
+def _extract_canary(
+    sources: Iterable[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        raw = source.get("canary")
+        if isinstance(raw, Mapping):
+            return dict(_json_safe(dict(raw)))
+        if isinstance(raw, bool):
+            return {"ok": raw}
+    flat: dict[str, Any] = {}
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for name in (
+            "ok",
+            "model",
+            "latency_ms",
+            "completion_tokens",
+            "detail",
+            "error",
+            "http_status",
+            "reason",
+        ):
+            key = f"canary_{name}"
+            if name not in flat and source.get(key) is not None:
+                flat[name] = source.get(key)
+    return dict(_json_safe(flat)) if flat else None
+
+
+def _nested_layers_from_containers(
+    containers: Iterable[Mapping[str, Any]],
+) -> Any:
+    for container in containers:
+        if not isinstance(container, Mapping):
+            continue
+        for nested_key in ("actual", "placement", "predicted"):
+            nested = container.get(nested_key)
+            if not isinstance(nested, Mapping):
+                continue
+            for key in ("loaded_layers", "layers_loaded", "layers"):
+                if nested.get(key) is not None:
+                    return nested.get(key)
+            devices = nested.get("devices")
+            if isinstance(devices, list) and devices:
+                total = 0
+                valid = True
+                for device in devices:
+                    if not isinstance(device, Mapping) or device.get("layers") is None:
+                        valid = False
+                        break
+                    try:
+                        total += int(float(device.get("layers")))
+                    except (TypeError, ValueError):
+                        valid = False
+                        break
+                if valid and total > 0:
+                    return total
+            if nested.get("n_layers") is not None:
+                try:
+                    return int(nested.get("n_layers"))
+                except (TypeError, ValueError):
+                    pass
+    return None
+
+
+def _extract_layers(
+    sources: list[Mapping[str, Any]],
+) -> tuple[Any, Any]:
+    loaded: Any = None
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for key in ("loaded_layers", "layers_loaded"):
+            if source.get(key) is not None:
+                loaded = source.get(key)
+                break
+        if loaded is not None:
+            break
+    layers: Any = None
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        if source.get("layers") is not None:
+            layers = source.get("layers")
+            break
+    if layers is None and loaded is None:
+        nested = _nested_layers_from_containers(sources)
+        if nested is not None:
+            layers = nested
+            loaded = nested
+    elif layers is None:
+        layers = loaded
+    elif loaded is None:
+        loaded = layers
+    return layers, loaded
+
+
 def infer_progress(
     job: Mapping[str, Any] | None = None,
     llama: Mapping[str, Any] | None = None,
@@ -903,9 +1067,23 @@ def infer_progress(
     job_map = _mapping(job) or _mapping(status_map.get("job"))
     llama_map = _mapping(llama) or _mapping(status_map.get("llama"))
     lifecycle = _mapping(status_map.get("lifecycle")) or _mapping(job_map.get("lifecycle"))
+    deployment = _mapping(llama_map.get("deployment")) or _mapping(
+        status_map.get("deployment")
+    )
+    sources = [job_map, lifecycle, llama_map, status_map, deployment]
     stage = infer_stage(job_map, llama_map, status_map)
     at = float(now if now is not None else (clock or time.time)())
-    elapsed = _elapsed_from_sources((job_map, lifecycle, status_map, llama_map), now=at)
+    elapsed = _elapsed_from_sources(sources, now=at)
+
+    failure: dict[str, Any] | None = None
+    failure_source: Mapping[str, Any] | None = None
+    for source in sources:
+        candidate = source.get("failure") if isinstance(source, Mapping) else None
+        if isinstance(candidate, Mapping) and candidate:
+            failure_source = candidate
+            failure = dict(_json_safe(dict(candidate)))
+            break
+
     error = None
     hint = None
     if stage == STAGE_FAILED:
@@ -913,26 +1091,73 @@ def infer_progress(
             job_map.get("error"),
             job_map.get("message") if job_map.get("ok") is False else "",
             llama_map.get("error"),
-            _mapping(llama_map.get("deployment")).get("last_error"),
-            _mapping(job_map.get("failure")).get("message") if isinstance(job_map.get("failure"), Mapping) else "",
+            deployment.get("last_error"),
+            failure_source.get("message") if failure_source else "",
         ) or "Model load failed."
-        failure = job_map.get("failure")
-        if isinstance(failure, Mapping):
-            hint = _first_text(failure.get("hint"), failure.get("actionable")) or None
+        if failure_source:
+            hint = _first_text(
+                failure_source.get("hint"), failure_source.get("actionable")
+            ) or None
         hint = hint or _first_text(
             job_map.get("hint"),
             job_map.get("actionable"),
             lifecycle.get("hint"),
         ) or FAILURE_HINTS["load_failed"]
+        if failure is None:
+            failure = failure_metadata(error, hint=hint, at=at)
+        else:
+            if not failure.get("message"):
+                failure["message"] = error
+            if not failure.get("hint"):
+                failure["hint"] = hint
+            if not failure.get("actionable"):
+                failure["actionable"] = failure.get("hint") or hint
+    elif hint is None:
+        hint = _first_text(
+            job_map.get("hint"),
+            job_map.get("actionable"),
+            lifecycle.get("hint"),
+            failure_source.get("hint") if failure_source else "",
+            failure_source.get("actionable") if failure_source else "",
+        ) or None
+
     progress = stage_progress(stage) if stage else None
-    raw_progress = job_map.get("progress", lifecycle.get("progress"))
-    if raw_progress is not None:
+    raw_job_progress = job_map.get("progress")
+    raw_lifecycle_progress = lifecycle.get("progress")
+    if raw_job_progress is not None:
         try:
-            numeric = float(raw_progress)
+            numeric = float(raw_job_progress)
         except (TypeError, ValueError):
             numeric = None
-        if numeric is not None and 0 <= numeric <= 100:
-            progress = round(numeric / 100.0, 4)
+        if numeric is not None:
+            unit = str(job_map.get("progress_unit") or "").strip().lower()
+            if unit == "ratio" and 0 <= numeric <= 1:
+                progress = round(numeric, 4)
+            elif 0 <= numeric <= 100:
+                progress = round(numeric / 100.0, 4)
+    elif raw_lifecycle_progress is not None:
+        try:
+            numeric = float(raw_lifecycle_progress)
+        except (TypeError, ValueError):
+            numeric = None
+        if numeric is not None:
+            if 0 <= numeric <= 1:
+                progress = round(numeric, 4)
+            elif 0 <= numeric <= 100:
+                progress = round(numeric / 100.0, 4)
+    else:
+        raw_other_progress = _first_numeric_value(
+            (llama_map, status_map, deployment),
+            ("progress", "progress_ratio"),
+            minimum=0,
+        )
+        if raw_other_progress is not None:
+            if raw_other_progress <= 1:
+                progress = round(raw_other_progress, 4)
+            elif raw_other_progress <= 100:
+                progress = round(raw_other_progress / 100.0, 4)
+    progress_pct = None if progress is None else round(progress * 100, 1)
+
     cancel_requested = bool(
         job_map.get("cancelled") is True
         or job_map.get("cancel_requested") is True
@@ -940,6 +1165,113 @@ def infer_progress(
         or status_map.get("cancel_requested") is True
         or lifecycle.get("cancel_requested")
     )
+    cancel_requested_at = _first_timestamp_value(
+        sources, ("cancel_requested_at",)
+    )
+    cancel_reason = _first_text(
+        lifecycle.get("cancel_reason"),
+        job_map.get("cancel_reason"),
+        status_map.get("cancel_reason"),
+        llama_map.get("cancel_reason"),
+    ) or None
+
+    started_at = _first_timestamp_value(sources, ("started_at",))
+    if started_at is None and elapsed is not None:
+        started_at = round(max(0.0, at - elapsed), 3)
+    stage_started_at = _first_timestamp_value(sources, ("stage_started_at",))
+    if stage_started_at is None:
+        stage_started_at = started_at
+    updated_at = _first_timestamp_value(sources, ("updated_at",))
+    if updated_at is None:
+        updated_at = at
+    finished_at = _first_timestamp_value(sources, ("finished_at",))
+    terminal = stage in TERMINAL_STAGES if stage else False
+
+    stage_elapsed_s = _first_numeric_value(
+        sources,
+        ("stage_elapsed_s", "stage_elapsed_seconds"),
+        minimum=0,
+    )
+    if stage_elapsed_s is None and stage_started_at is not None:
+        end = finished_at if terminal and finished_at is not None else at
+        stage_elapsed_s = round(max(0.0, end - stage_started_at), 3)
+    elif stage_elapsed_s is None and elapsed is not None:
+        stage_elapsed_s = elapsed
+
+    found_stage_timeout, raw_stage_timeout = _first_present(
+        sources, ("stage_timeout_s", "stage_timeout")
+    )
+    if found_stage_timeout:
+        stage_timeout_s = _timeout_value(raw_stage_timeout)
+    else:
+        stage_timeout_s = DEFAULT_STAGE_TIMEOUTS.get(stage) if stage else None
+    found_total_timeout, raw_total_timeout = _first_present(
+        sources, ("total_timeout_s", "total_timeout")
+    )
+    if found_total_timeout:
+        total_timeout_s = _timeout_value(raw_total_timeout)
+    else:
+        total_timeout_s = DEFAULT_TOTAL_TIMEOUT_S
+
+    timeout_info = None
+    active = stage in ACTIVE_STAGES if stage else False
+    if active:
+        if (
+            stage_timeout_s is not None
+            and stage_elapsed_s is not None
+            and stage_elapsed_s >= stage_timeout_s
+        ):
+            timeout_info = {
+                "kind": "stage",
+                "stage": stage,
+                "elapsed_s": stage_elapsed_s,
+                "timeout_s": stage_timeout_s,
+                "overall_elapsed_s": elapsed if elapsed is not None else stage_elapsed_s,
+                "at": at,
+            }
+        elif (
+            total_timeout_s is not None
+            and elapsed is not None
+            and elapsed >= total_timeout_s
+        ):
+            timeout_info = {
+                "kind": "total",
+                "stage": stage,
+                "elapsed_s": elapsed,
+                "timeout_s": total_timeout_s,
+                "overall_elapsed_s": elapsed,
+                "at": at,
+            }
+        if timeout_info is None:
+            for source in sources:
+                candidate = source.get("timeout") if isinstance(source, Mapping) else None
+                if isinstance(candidate, Mapping):
+                    timeout_info = dict(_json_safe(dict(candidate)))
+                    break
+    timed_out = bool(timeout_info is not None)
+    if not timed_out and active:
+        timed_out = any(
+            source.get("timed_out") is True
+            for source in sources
+            if isinstance(source, Mapping)
+        )
+
+    canary = _extract_canary(sources)
+    layers, loaded_layers = _extract_layers(sources)
+    canary_ok = canary.get("ok") if isinstance(canary, Mapping) else None
+    canary_model = canary.get("model") if isinstance(canary, Mapping) else None
+    canary_latency_ms = (
+        canary.get("latency_ms") if isinstance(canary, Mapping) else None
+    )
+    canary_completion_tokens = (
+        canary.get("completion_tokens") if isinstance(canary, Mapping) else None
+    )
+    canary_detail = canary.get("detail") if isinstance(canary, Mapping) else None
+    canary_error = canary.get("error") if isinstance(canary, Mapping) else None
+    canary_http_status = (
+        canary.get("http_status") if isinstance(canary, Mapping) else None
+    )
+
     model = _first_text(
         job_map.get("model"),
         llama_map.get("model"),
@@ -949,15 +1281,38 @@ def infer_progress(
     return _json_safe(
         {
             "stage": stage,
-            "active": stage in ACTIVE_STAGES if stage else False,
-            "terminal": stage in TERMINAL_STAGES if stage else False,
+            "active": active,
+            "terminal": terminal,
+            "started_at": started_at,
+            "stage_started_at": stage_started_at,
+            "updated_at": updated_at,
+            "finished_at": finished_at,
             "elapsed_s": elapsed,
+            "stage_elapsed_s": stage_elapsed_s,
+            "stage_timeout_s": stage_timeout_s,
+            "total_timeout_s": total_timeout_s,
+            "timeout": timeout_info,
+            "timed_out": timed_out,
             "progress": progress,
-            "progress_pct": None if progress is None else round(progress * 100, 1),
+            "progress_pct": progress_pct,
+            "progress_percent": progress_pct,
             "model": model or None,
             "error": error,
             "hint": hint,
+            "failure": failure,
+            "canary": canary,
+            "canary_ok": canary_ok,
+            "canary_model": canary_model,
+            "canary_latency_ms": canary_latency_ms,
+            "canary_completion_tokens": canary_completion_tokens,
+            "canary_detail": canary_detail,
+            "canary_error": canary_error,
+            "canary_http_status": canary_http_status,
+            "layers": layers,
+            "loaded_layers": loaded_layers,
             "cancel_requested": cancel_requested,
+            "cancel_requested_at": cancel_requested_at,
+            "cancel_reason": cancel_reason,
             "source": "inferred" if stage else "idle",
             "at": at,
         }

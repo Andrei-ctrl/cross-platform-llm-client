@@ -102,6 +102,10 @@ class ClusterChannel(
                     "throttled" to (alive && status.optBoolean("throttled")),
                     "id" to ClusterWorkerService.workerId(context),
                     "batteryUnrestricted" to isBatteryUnrestricted(),
+                    "rpcProtocol" to status.optString("rpcProtocol")
+                        .takeIf { it.isNotEmpty() } ?: ClusterWorkerService.RPC_PROTOCOL,
+                    "workerProtocolVersion" to status.optString("workerProtocolVersion")
+                        .takeIf { it.isNotEmpty() } ?: ClusterWorkerService.WORKER_PROTOCOL_VERSION,
                 ))
             }
             "localFreeRamMb" -> result.success(ClusterWorkerService.availableRamMb(context))
@@ -271,6 +275,8 @@ class ClusterChannel(
                 "model" to attrs["model"],
                 "id" to attrs["id"],
                 "version" to attrs["v"],
+                "rpcProtocol" to (attrs["proto"] ?: attrs["rpc_protocol"]),
+                "workerProtocolVersion" to attrs["worker_protocol_version"],
             )
         }.filter { it["host"] != null }
     }

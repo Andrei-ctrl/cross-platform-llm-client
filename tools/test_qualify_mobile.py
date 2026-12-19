@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
-from io import BytesIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -924,6 +924,197 @@ class DryRunHarnessTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             reports = list(Path(tmp).glob("qualify_s23_*.md"))
             self.assertEqual(len(reports), 1)
+
+
+class RpcProtocolTests(unittest.TestCase):
+    def test_normalize_and_compatibility(self):
+        self.assertEqual(qm.normalize_rpc_protocol("rpc7"), "7.0.0")
+        self.assertEqual(qm.normalize_rpc_protocol("12"), "12.0.0")
+        self.assertEqual(qm.normalize_rpc_protocol("v12.1.3"), "12.1.3")
+        self.assertIsNone(qm.normalize_rpc_protocol(""))
+        self.assertIsNone(qm.normalize_rpc_protocol("rpc7.x"))
+        self.assertIsNone(qm.normalize_rpc_protocol(True))
+        self.assertFalse(qm.rpc_protocol_compatible("7.0.0", "12.0.0"))
+        self.assertTrue(qm.rpc_protocol_compatible("rpc12", "12.0.0"))
+        self.assertTrue(qm.rpc_protocol_compatible("12.0.9", "12.0.0"))
+        self.assertFalse(qm.rpc_protocol_compatible("12.1.0", "12.0.0"))
+        self.assertFalse(qm.rpc_protocol_compatible("13.0.0", "12.0.0"))
+        self.assertFalse(qm.rpc_protocol_compatible("bogus", "12.0.0"))
+
+    def test_mismatch_action_is_actionable(self):
+        message = qm.protocol_mismatch_action("7.0.0", "12.0.0")
+        self.assertIn("7.0.0", message)
+        self.assertIn("12.0.0", message)
+        self.assertIn("b13501", message)
+        self.assertIn("candidate-only", message)
+
+    def test_detect_handshake_version_mismatch(self):
+        text = "RPC server version mismatch: 7.0.0\nfailed to list devices\n"
+        result = qm.detect_handshake_protocol_mismatch(text)
+        self.assertIsNotNone(result)
+        self.assertTrue(result["mismatch"])
+        self.assertFalse(result["compatible"])
+        self.assertEqual(result["worker_protocol"], "7.0.0")
+        self.assertEqual(result["expected_protocol"], "12.0.0")
+        self.assertIn("b13501", result["message"])
+        self.assertIsNone(qm.detect_handshake_protocol_mismatch("RPC0: host:50052 (1 MiB, 1 MiB free)"))
+
+    def test_detect_hello_size_and_command_mismatch(self):
+        hello = (
+            "HELLO request size mismatch (8 vs 12) — client needs upgrade to "
+            "protocol v7.x\n"
+        )
+        result = qm.detect_handshake_protocol_mismatch(hello)
+        self.assertIsNotNone(result)
+        self.assertTrue(result["mismatch"])
+        self.assertEqual(result["worker_protocol"], "7.0.0")
+
+        command = qm.detect_handshake_protocol_mismatch("Expected HELLO command, update client\n")
+        self.assertIsNotNone(command)
+        self.assertTrue(command["mismatch"])
+        self.assertIsNone(command["worker_protocol"])
+
+    def test_extract_protocol_from_registration_and_mdns_shapes(self):
+        registration = {
+            "capabilities": {
+                "rpc_protocol": "7.0.0",
+                "worker_protocol_version": "7.0.0",
+            }
+        }
+        self.assertEqual(qm.extract_worker_protocol(registration), "7.0.0")
+        mdn = {"v": "rpc7", "proto": "7.0.0", "txt": {"proto": "7.0.0"}}
+        self.assertEqual(qm.extract_worker_protocol(mdn), "7.0.0")
+        legacy = {"txt": {"v": "rpc7"}}
+        self.assertEqual(qm.extract_worker_protocol(legacy), "7.0.0")
+        assessed = qm.assess_worker_protocol_metadata(registration)
+        self.assertIsNotNone(assessed)
+        self.assertTrue(assessed["mismatch"])
+        self.assertFalse(assessed["compatible"])
+        self.assertIsNone(qm.extract_worker_protocol({"name": "phone"}))
+
+    def test_list_devices_cli_reports_actionable_protocol_mismatch(self):
+        proc = SimpleNamespace(
+            returncode=0,
+            stdout="",
+            stderr="RPC server version mismatch: 7.0.0\n",
+        )
+        with patch.object(qm.Path, "is_file", return_value=True), patch.object(
+            qm.subprocess, "run", return_value=proc
+        ):
+            result = qm.list_devices_cli("llama-cli", "phone:50052", 5.0)
+        self.assertFalse(result["ok"])
+        self.assertIsNotNone(result["protocol_mismatch"])
+        self.assertIn("b13501", result["error"])
+        self.assertEqual(result["devices"], [])
+
+    def test_run_qualification_fails_on_probe_handshake_protocol_mismatch(self):
+        phone = "100.87.95.74:50052"
+
+        def fake_list(rpc: str, timeout_s: float) -> dict:
+            return {
+                "ok": False,
+                "rpc": rpc,
+                "devices": [],
+                "error": "no RPC devices parsed",
+                "stdout": "RPC server version mismatch: 7.0.0\n",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = qm.QualifyConfig(
+                dry_run=False,
+                probe=True,
+                report_dir=Path(tmp),
+            )
+            result = qm.run_qualification(
+                cfg,
+                tcp_fn=lambda host, port, timeout: True,
+                list_fn=fake_list,
+                stamp="protocol-mismatch",
+            )
+        gates = {gate["id"]: gate for gate in result["gates"]}
+        self.assertEqual(gates["individual_discovery"]["status"], "fail")
+        self.assertEqual(gates["rpc_protocol_compatibility"]["status"], "fail")
+        self.assertIn("b13501", gates["rpc_protocol_compatibility"]["detail"])
+        self.assertTrue(result["protocol_compatibility"]["mismatch"])
+        self.assertEqual(result["protocol_compatibility"]["worker_protocol"], "7.0.0")
+
+    def test_run_qualification_checks_registration_and_handshake_log_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registration = Path(tmp) / "worker.json"
+            registration.write_text(
+                json.dumps({"capabilities": {"rpc_protocol": "7.0.0"}}),
+                encoding="utf-8",
+            )
+            cfg = qm.QualifyConfig(
+                dry_run=True,
+                report_dir=Path(tmp),
+                worker_registration_path=registration,
+            )
+            result = qm.run_qualification(cfg, stamp="registration")
+            self.assertTrue(result["protocol_compatibility"]["mismatch"])
+            gates = {gate["id"]: gate for gate in result["gates"]}
+            self.assertEqual(gates["rpc_protocol_compatibility"]["status"], "fail")
+            self.assertEqual(gates["individual_discovery"]["status"], "fail")
+
+            matching = Path(tmp) / "worker-ok.json"
+            matching.write_text(
+                json.dumps({"capabilities": {"rpc_protocol": "12.0.0"}}),
+                encoding="utf-8",
+            )
+            ok_cfg = qm.QualifyConfig(
+                dry_run=True,
+                report_dir=Path(tmp),
+                worker_registration_path=matching,
+            )
+            ok_result = qm.run_qualification(ok_cfg, stamp="registration-ok")
+            self.assertFalse(ok_result["protocol_compatibility"]["mismatch"])
+            self.assertTrue(ok_result["protocol_compatibility"]["compatible"])
+            ok_gates = {gate["id"]: gate for gate in ok_result["gates"]}
+            self.assertEqual(ok_gates["rpc_protocol_compatibility"]["status"], "pass")
+
+            log_path = Path(tmp) / "handshake.log"
+            log_path.write_text("RPC server version mismatch: 7.0.0\n", encoding="utf-8")
+            log_cfg = qm.QualifyConfig(
+                dry_run=True,
+                report_dir=Path(tmp),
+                handshake_log_path=log_path,
+            )
+            log_result = qm.run_qualification(log_cfg, stamp="handshake-log")
+            self.assertTrue(log_result["protocol_compatibility"]["mismatch"])
+            log_gates = {gate["id"]: gate for gate in log_result["gates"]}
+            self.assertEqual(log_gates["rpc_protocol_compatibility"]["status"], "fail")
+
+    def test_cli_protocol_mismatch_fails_with_actionable_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = StringIO()
+            stdout = StringIO()
+            with patch("sys.stderr", stderr), patch("sys.stdout", stdout):
+                rc = qm.main(
+                    [
+                        "--dry-run",
+                        "--worker-protocol",
+                        "rpc7",
+                        "--report-dir",
+                        tmp,
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("b13501", stderr.getvalue())
+            report = next(Path(tmp).glob("qualify_s23_*.md"))
+            self.assertIn("RPC protocol compatibility", report.read_text(encoding="utf-8"))
+
+            stdout = StringIO()
+            with patch("sys.stdout", stdout):
+                rc_ok = qm.main(
+                    [
+                        "--dry-run",
+                        "--worker-protocol",
+                        "rpc12",
+                        "--report-dir",
+                        tmp,
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
 
 
 if __name__ == "__main__":

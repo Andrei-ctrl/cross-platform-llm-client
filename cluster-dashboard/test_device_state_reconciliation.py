@@ -180,9 +180,11 @@ class ActivePlacementReconciliationTests(unittest.TestCase):
         ]
         self.assertTrue(endpoint_rows)
         self.assertTrue(any(row.get("memory_source") == "verified_placement" for row in endpoint_rows))
-        self.assertIsNotNone(state["schedule_plan"])
-        planned_endpoints = {row["endpoint"] for row in state["schedule_plan"]["devices"]}
-        self.assertIn(PC_ENDPOINT, planned_endpoints)
+        # No model has been selected in this fixture: never fabricate the old
+        # stories15M 18.2 MiB schedule preview. Model-specific previews are
+        # produced from exact GGUF metadata when a model is selected.
+        self.assertIsNone(state["schedule_plan"])
+        self.assertIsNone(state["placement_preview"])
 
     def test_stale_probe_does_not_fake_fresh_failure_or_timestamp(self):
         old_observed = "2026-12-19T08:00:00+00:00"
@@ -350,13 +352,8 @@ class ActivePlacementReconciliationTests(unittest.TestCase):
             if row["endpoint"] == SERVER_ENDPOINT
         )
         self.assertEqual(accounting_row["kind"], "server-cpu")
-        self.assertIsNotNone(state["schedule_plan"])
-        plan_kinds = [
-            row["kind"] for row in state["schedule_plan"]["devices"]
-            if row["endpoint"] == SERVER_ENDPOINT
-        ]
-        self.assertTrue(plan_kinds)
-        self.assertTrue(all(kind == "server-cpu" for kind in plan_kinds))
+        self.assertIsNone(state["schedule_plan"])
+        self.assertIsNone(state["placement_preview"])
 
 
 class DiscoveryProbeBudgetTests(unittest.TestCase):

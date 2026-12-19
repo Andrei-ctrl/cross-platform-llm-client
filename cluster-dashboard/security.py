@@ -8,6 +8,11 @@ The dashboard supports three credential forms:
 * An expiring, randomly generated session identifier stored in an
   ``HttpOnly`` cookie.  The raw bearer token is never a valid cookie value.
 
+Trusted LAN workstations remain read-only viewers by default.  A trusted
+workstation that proves the configured token does so by remembering the
+resulting valid session cookie (which can use the longer remember TTL); LAN
+membership alone never promotes a viewer to admin and never mints a session.
+
 Session identifiers live only in memory, are stored as SHA-256 digests, are
 compared in constant time, and expire after a bounded TTL.  The store is
 thread-safe because the dashboard serves concurrent requests from a
@@ -19,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import math
 import secrets
 import threading
 import time
@@ -28,6 +34,10 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 SESSION_COOKIE_NAME = "compute_kombinat_session"
 DEFAULT_SESSION_TTL_SECONDS = 12 * 60 * 60
+# A trusted workstation can opt into remembering a valid session cookie for
+# one week.  Seven days keeps the convenience window bounded (no permanent
+# cookie) while remaining long enough for a dedicated workstation.
+REMEMBER_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_MAX_SESSIONS = 1024
 MAX_SESSION_ID_LENGTH = 512
 
@@ -37,9 +47,14 @@ READ_ONLY_API_PATHS = frozenset(
         "/api/models",
         "/api/benchmark/status",
         "/api/benchmark/history",
+        # Ephemeral placement computation only; must not mutate coordinator
+        # state, so LAN viewers may read/preview it.
+        "/api/placement/preview",
+        "/api/deployments/history",
     }
 )
-OPTIMIZE_QUERY_KEYS = frozenset({"model", "mode", "auto_distribute"})
+# Query keys that refresh the adaptive layer optimize preview on GET.
+OPTIMIZE_QUERY_KEYS = frozenset({"model", "mode", "auto_distribute", "ctx", "context"})
 
 
 def is_loopback_host(host: str) -> bool:
@@ -60,6 +75,51 @@ def validate_tls_configuration(host: str, certificate: str, private_key: str) ->
         return
     if not str(certificate or "").strip() or not str(private_key or "").strip():
         raise ValueError("TLS certificate and private key are required for LAN dashboard access")
+
+
+def resolve_session_ttl(remember: bool, ttl_seconds: float | None = None) -> float:
+    """Return the bounded lifetime for a newly issued session.
+
+    An explicit positive ``ttl_seconds`` wins; otherwise ``remember`` selects
+    the one-week trusted-workstation lifetime and the default is 12 hours.
+    """
+    if ttl_seconds is not None:
+        ttl = float(ttl_seconds)
+    elif remember:
+        ttl = float(REMEMBER_SESSION_TTL_SECONDS)
+    else:
+        ttl = float(DEFAULT_SESSION_TTL_SECONDS)
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError("ttl_seconds must be positive")
+    return ttl
+
+
+def session_cookie_attributes(*, secure: bool, max_age: int | None = None) -> str:
+    """Return cookie attributes for the dashboard session cookie."""
+    attributes = ["HttpOnly", "SameSite=Strict", "Path=/"]
+    if secure:
+        attributes.append("Secure")
+    if max_age is not None:
+        age = int(max_age)
+        if age < 0:
+            raise ValueError("max_age must be non-negative")
+        attributes.append(f"Max-Age={age}")
+    return "; ".join(attributes)
+
+
+def session_cookie_header(
+    session_id: str,
+    *,
+    secure: bool,
+    max_age: int | None = None,
+) -> str:
+    """Return a complete ``Set-Cookie`` value for a session identifier."""
+    if not _valid_session_id_shape(session_id) or any(
+        ch in session_id for ch in "\r\n;"
+    ):
+        raise ValueError("invalid session id")
+    attributes = session_cookie_attributes(secure=secure, max_age=max_age)
+    return f"{SESSION_COOKIE_NAME}={session_id}; {attributes}"
 
 
 def _session_digest(session_id: str) -> str:
@@ -356,13 +416,20 @@ def is_admin_route(path: str, method: str = "GET") -> bool:
     Unknown API routes default to admin (fail closed).  Worker lifecycle
     routes under ``/api/v1/workers`` authenticate with per-worker registration
     tokens and are handled separately by the server, so they are not
-    dashboard-admin routes.  ``/api/auth/session`` is the login endpoint.
+    dashboard-admin routes.  ``/api/auth/session`` is the login/session-status
+    endpoint: GET/HEAD/OPTIONS report viewer-visible status, while POST
+    issuance is separately token-gated and stays non-admin for classification.
     """
     raw = str(path or "")
     route, _, query = raw.partition("?")
     verb = str(method or "GET").strip().upper()
     if route == "/api/auth/session":
-        return False
+        if verb in {"GET", "HEAD", "OPTIONS"}:
+            return False
+        # Session issuance is special-cased and requires token/session proof.
+        if verb == "POST":
+            return False
+        return route.startswith("/api/")
     if route == "/api/v1/workers" or route.startswith("/api/v1/workers/"):
         return False
     if verb in {"GET", "HEAD", "OPTIONS"}:

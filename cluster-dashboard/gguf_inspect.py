@@ -187,6 +187,7 @@ _EXPERT_RE = re.compile(
     r"(?:_exps(?:\.|$)|experts?(?:\.|$)|\.ffn_(?:gate|up|down)\.\d+\.)",
     re.IGNORECASE,
 )
+_NEXTN_RE = re.compile(r"(?:^|[._])nextn(?:[._]|$)", re.IGNORECASE)
 
 
 class GGUFInspectError(ValueError):
@@ -322,6 +323,9 @@ class GGUFInfo:
     quant: str | None = None
     alignment: int = DEFAULT_ALIGNMENT
     n_layers: int = 0
+    transformer_blocks: int = 0
+    prediction_blocks: int = 0
+    prediction_layers: tuple[int, ...] = ()
     layer_bytes: tuple[int, ...] = ()
     layer_expert_bytes: tuple[int, ...] = ()
     embedding_bytes: int = 0
@@ -387,6 +391,9 @@ class GGUFInfo:
             "quant": self.quant,
             "alignment": self.alignment,
             "n_layers": self.n_layers,
+            "transformer_blocks": self.transformer_blocks,
+            "prediction_blocks": self.prediction_blocks,
+            "prediction_layers": list(self.prediction_layers),
             "layer_bytes": list(self.layer_bytes),
             "layer_sizes_mib": [round(value, 6) for value in self.layer_sizes_mib],
             "layer_expert_bytes": list(self.layer_expert_bytes),
@@ -483,6 +490,11 @@ def size_table_from_layer_mib(
     **kwargs: Any,
 ) -> ModelSizeTable:
     return size_table_from_explicit(layer_sizes_mib=layer_sizes_mib, **kwargs)
+
+
+def _is_prediction_tensor_name(name: str) -> bool:
+    lowered = name.lower()
+    return ".nextn." in lowered or bool(_NEXTN_RE.search(name))
 
 
 def _classify_tensor_name(name: str) -> tuple[str, int | None, bool]:
@@ -835,6 +847,7 @@ def _parse_gguf(stream: BinaryIO, path: Path, file_size: int) -> GGUFInfo:
     type_counts: dict[int, int] = {}
     layer_bytes_map: dict[int, int] = {}
     layer_expert_map: dict[int, int] = {}
+    prediction_layer_set: set[int] = set()
     embed_bytes = output_bytes = norm_bytes = other_bytes = 0
     max_data_end = 0
 
@@ -871,6 +884,8 @@ def _parse_gguf(stream: BinaryIO, path: Path, file_size: int) -> GGUFInfo:
             layer_bytes_map[layer] = layer_bytes_map.get(layer, 0) + nbytes
             if is_expert:
                 layer_expert_map[layer] = layer_expert_map.get(layer, 0) + nbytes
+            if _is_prediction_tensor_name(name):
+                prediction_layer_set.add(layer)
         elif role == "embedding":
             embed_bytes += nbytes
         elif role == "output":
@@ -913,6 +928,11 @@ def _parse_gguf(stream: BinaryIO, path: Path, file_size: int) -> GGUFInfo:
     n_layers = max(block_count or 0, inferred_layers)
     layer_bytes = tuple(layer_bytes_map.get(index, 0) for index in range(n_layers))
     layer_expert_bytes = tuple(layer_expert_map.get(index, 0) for index in range(n_layers))
+    prediction_layers = tuple(
+        sorted(layer for layer in prediction_layer_set if 0 <= layer < n_layers)
+    )
+    prediction_blocks = len(prediction_layers)
+    transformer_blocks = max(0, n_layers - prediction_blocks)
     total_bytes = (
         sum(layer_bytes)
         + embed_bytes
@@ -941,6 +961,9 @@ def _parse_gguf(stream: BinaryIO, path: Path, file_size: int) -> GGUFInfo:
         quant=_infer_quant(metadata, type_counts),
         alignment=alignment,
         n_layers=n_layers,
+        transformer_blocks=transformer_blocks,
+        prediction_blocks=prediction_blocks,
+        prediction_layers=prediction_layers,
         layer_bytes=layer_bytes,
         layer_expert_bytes=layer_expert_bytes,
         embedding_bytes=embed_bytes,

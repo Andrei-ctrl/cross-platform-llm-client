@@ -95,6 +95,30 @@ The dashboard is the coordination boundary: it turns worker observations into sa
 - Browser POST authentication accepts HTTPS origins and parses the session body
   before authorization. Dashboard-facing qualification tools can trust the
   configured private CA through `COMPUTE_KOMBINAT_CA_CERT`.
+- `gguf_inspect.py` reports exact GGUF block metadata including transformer and
+  next-token prediction blocks. `distributed.build_placement_preview()` and
+  `distributed.inspect_model_metadata()` feed `/api/placement/preview` and the
+  Model Factory; previews use the same GGUF/layer/memory-admission engine as
+  launch, never the removed 18.2 MiB fallback, and carry a fingerprint that
+  `/api/llama/load` validates (409 stale, 422 actionable capacity rejection).
+- Host-RAM RPC pools are capped by fresh OS/worker telemetry in
+  `memory_accounting.apply_host_memory_caps()` (Linux `/proc/meminfo`
+  `MemAvailable`, Windows worker reserve); GPU/VRAM and mobile candidate RAM
+  are accounted separately. The launch joint probe applies the same caps so
+  preview and deployment plans agree.
+- `/api/state` exposes `auth` role state, `placement_preview`,
+  `deployment_history`, and enriched `gguf_models`; `/api/deployments/history`
+  reads the persistent SQLite history. Session cookies support an explicit
+  seven-day trusted-workstation `remember` flag, while viewers without an
+  administrator session receive structured `admin_required` errors and the UI
+  prompts inline without losing model selection.
+- Load jobs publish explicit lifecycle stages, support cooperative cancellation,
+  run a short inference canary after placement verification, and only enter
+  `READY` after the canary succeeds. Deployment history records request IDs,
+  stages, placement verification, and verified actual layers.
+- `cluster-dashboard/layer_split.py::classify` recognizes configured server and
+  PC endpoints so CPU/GPU pool kinds stay consistent between preview,
+  accounting, and launch admission.
 
 Citations: `README.md:65`, `cluster-dashboard/server.py:1600`, `cluster-dashboard/distributed.py:2139`
 

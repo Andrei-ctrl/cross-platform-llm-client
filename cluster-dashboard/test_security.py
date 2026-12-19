@@ -5,6 +5,10 @@ from unittest import mock
 
 from security import (
     DEFAULT_SESSION_STORE,
+    DEFAULT_SESSION_TTL_SECONDS,
+    OPTIMIZE_QUERY_KEYS,
+    READ_ONLY_API_PATHS,
+    REMEMBER_SESSION_TTL_SECONDS,
     SESSION_COOKIE_NAME,
     SessionStore,
     authorize_admin_request,
@@ -13,7 +17,10 @@ from security import (
     authorize_session_issuance,
     is_admin_route,
     issue_session,
+    resolve_session_ttl,
     revoke_session,
+    session_cookie_attributes,
+    session_cookie_header,
     validate_bind_configuration,
     validate_session,
     validate_tls_configuration,
@@ -222,6 +229,14 @@ class DashboardSecurityTests(unittest.TestCase):
             ("/api/v1/workers/phone-a", "GET"),
             ("/api/layers/optimize", "GET"),
             ("/api/auth/session", "POST"),
+            ("/api/placement/preview", "GET"),
+            ("/api/placement/preview?model=qwen&mode=auto", "GET"),
+            ("/api/placement/preview?model=qwen", "HEAD"),
+            ("/api/deployments/history", "GET"),
+            ("/api/deployments/history?limit=25", "GET"),
+            ("/api/auth/session", "GET"),
+            ("/api/auth/session", "HEAD"),
+            ("/api/auth/session", "OPTIONS"),
         ):
             self.assertFalse(is_admin_route(path, method), f"{method} {path}")
 
@@ -232,12 +247,212 @@ class DashboardSecurityTests(unittest.TestCase):
             ("/api/layers/rebalance", "POST"),
             ("/api/layers/optimize", "POST"),
             ("/api/layers/optimize?model=qwen", "GET"),
+            ("/api/layers/optimize?mode=auto", "GET"),
+            ("/api/layers/optimize?auto_distribute=true", "GET"),
+            ("/api/placement/preview", "POST"),
+            ("/api/placement/preview?model=qwen", "POST"),
+            ("/api/deployments/history", "POST"),
+            ("/api/auth/session", "DELETE"),
             ("/api/tailnet/scan", "POST"),
             ("/api/chat", "POST"),
             ("/api/unknown", "GET"),
+            ("/api/unknown?view=all", "GET"),
             ("/api/unknown", "POST"),
         ):
             self.assertTrue(is_admin_route(path, method), f"{method} {path}")
+
+        self.assertIn("/api/placement/preview", READ_ONLY_API_PATHS)
+        self.assertIn("/api/deployments/history", READ_ONLY_API_PATHS)
+        self.assertIn("model", OPTIMIZE_QUERY_KEYS)
+        self.assertIn("mode", OPTIMIZE_QUERY_KEYS)
+        self.assertIn("auto_distribute", OPTIMIZE_QUERY_KEYS)
+
+    def test_trusted_lan_viewer_new_read_only_routes_and_admin_writes(self):
+        args = (
+            "0.0.0.0",
+            "secret",
+            None,
+            None,
+            "192.168.1.42",
+            "192.168.1.0/24",
+        )
+        for path, method in (
+            ("/api/placement/preview?model=qwen&mode=auto", "GET"),
+            ("/api/deployments/history?limit=25", "GET"),
+            ("/api/auth/session", "GET"),
+        ):
+            self.assertTrue(
+                authorize_route_request(
+                    "0.0.0.0",
+                    "secret",
+                    path,
+                    method,
+                    None,
+                    None,
+                    "192.168.1.42",
+                    "192.168.1.0/24",
+                ),
+                f"{method} {path}",
+            )
+        self.assertFalse(
+            authorize_route_request(
+                "0.0.0.0",
+                "secret",
+                "/api/placement/preview",
+                "POST",
+                None,
+                None,
+                "192.168.1.42",
+                "192.168.1.0/24",
+            )
+        )
+        self.assertFalse(authorize_admin_request(*args))
+        # Loopback peers still retain admin access for local maintenance.
+        self.assertTrue(
+            authorize_admin_request(
+                "0.0.0.0",
+                "secret",
+                None,
+                None,
+                "127.0.0.1",
+                "192.168.1.0/24",
+            )
+        )
+
+    def test_remember_session_ttl_helpers(self):
+        self.assertEqual(DEFAULT_SESSION_TTL_SECONDS, 12 * 60 * 60)
+        self.assertEqual(REMEMBER_SESSION_TTL_SECONDS, 7 * 24 * 60 * 60)
+        self.assertGreater(REMEMBER_SESSION_TTL_SECONDS, DEFAULT_SESSION_TTL_SECONDS)
+        self.assertEqual(
+            resolve_session_ttl(False), float(DEFAULT_SESSION_TTL_SECONDS)
+        )
+        self.assertEqual(
+            resolve_session_ttl(True), float(REMEMBER_SESSION_TTL_SECONDS)
+        )
+        self.assertEqual(resolve_session_ttl(False, 60), 60.0)
+        self.assertEqual(resolve_session_ttl(True, 60), 60.0)
+        for bad in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                resolve_session_ttl(False, bad)
+
+    def test_remember_session_expires_via_injected_clock(self):
+        clock = FakeClock()
+        ttl = resolve_session_ttl(True)
+        store = SessionStore(ttl_seconds=ttl, clock=clock)
+        session_id = store.issue()
+        cookie = f"{SESSION_COOKIE_NAME}={session_id}"
+        clock.advance(ttl - 1)
+        self.assertTrue(
+            authorize_api_request(
+                "192.168.1.14",
+                "secret",
+                None,
+                cookie,
+                session_store=store,
+                clock=clock,
+            )
+        )
+        self.assertTrue(
+            authorize_admin_request(
+                "192.168.1.14",
+                "secret",
+                None,
+                cookie,
+                "192.168.1.42",
+                "192.168.1.0/24",
+                session_store=store,
+                clock=clock,
+            )
+        )
+        clock.advance(1)
+        self.assertFalse(store.validate(session_id))
+        self.assertFalse(
+            authorize_api_request(
+                "192.168.1.14",
+                "secret",
+                None,
+                cookie,
+                session_store=store,
+                clock=clock,
+            )
+        )
+        self.assertFalse(
+            authorize_admin_request(
+                "192.168.1.14",
+                "secret",
+                None,
+                cookie,
+                "192.168.1.42",
+                "192.168.1.0/24",
+                session_store=store,
+                clock=clock,
+            )
+        )
+
+    def test_session_cookie_helpers_and_flags(self):
+        self.assertEqual(
+            session_cookie_attributes(secure=False),
+            "HttpOnly; SameSite=Strict; Path=/",
+        )
+        self.assertEqual(
+            session_cookie_attributes(secure=True),
+            "HttpOnly; SameSite=Strict; Path=/; Secure",
+        )
+        self.assertEqual(
+            session_cookie_attributes(secure=False, max_age=3600),
+            "HttpOnly; SameSite=Strict; Path=/; Max-Age=3600",
+        )
+        self.assertEqual(
+            session_cookie_attributes(secure=True, max_age=604800),
+            "HttpOnly; SameSite=Strict; Path=/; Secure; Max-Age=604800",
+        )
+        self.assertEqual(
+            session_cookie_header("abc123", secure=False),
+            f"{SESSION_COOKIE_NAME}=abc123; HttpOnly; SameSite=Strict; Path=/",
+        )
+        self.assertEqual(
+            session_cookie_header("abc123", secure=True, max_age=120),
+            f"{SESSION_COOKIE_NAME}=abc123; HttpOnly; SameSite=Strict; Path=/; Secure; Max-Age=120",
+        )
+        with self.assertRaises(ValueError):
+            session_cookie_attributes(secure=True, max_age=-1)
+        for invalid in ("", "bad;id", "bad\r\nid"):
+            with self.assertRaises(ValueError):
+                session_cookie_header(invalid, secure=True)
+
+    def test_trusted_lan_cannot_mint_session_without_token(self):
+        store = SessionStore(clock=FakeClock())
+        for supplied, authorization, cookie in (
+            (None, None, None),
+            ("", None, None),
+            ("wrong", None, None),
+            (None, "Bearer wrong", None),
+            (None, None, f"{SESSION_COOKIE_NAME}=secret"),
+            (None, None, f"{SESSION_COOKIE_NAME}=unknown-session"),
+        ):
+            self.assertFalse(
+                authorize_session_issuance(
+                    "192.168.1.14",
+                    "secret",
+                    supplied,
+                    authorization,
+                    cookie,
+                    session_store=store,
+                ),
+                (supplied, authorization, cookie),
+            )
+        # Trusted-LAN viewer status never grants admin, even after remembering.
+        self.assertFalse(
+            authorize_admin_request(
+                "0.0.0.0",
+                "secret",
+                None,
+                None,
+                "192.168.1.42",
+                "192.168.1.0/24",
+                session_store=store,
+            )
+        )
 
     def test_trusted_lan_is_viewer_only_for_admin_routes(self):
         store = SessionStore(clock=FakeClock())

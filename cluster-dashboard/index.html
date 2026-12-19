@@ -104,10 +104,48 @@
 @media(max-width:900px){.live-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.bench-grid{grid-template-columns:1fr}}
 @media(max-width:550px){.live-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.nav button{padding:6px 8px;font-size:9px}}
 
-</style><style>.emblem{content:url('/robot-emblem.png');width:93px;height:96px;object-fit:contain;image-rendering:pixelated}@media(max-width:550px){.emblem{width:59px;height:66px}}.freshness-card{grid-column:span 3}.freshness-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.freshness-value{display:block;font-size:13px;color:var(--cream);margin-top:4px}.freshness-value.warn{color:#e8b383}.freshness-value.good{color:var(--green)}.freshness-detail{margin:8px 0 0;color:var(--muted);font-size:10px;line-height:1.45}.evidence-pill{display:inline-block;border:1px solid #77613a;padding:3px 6px;font-size:10px;letter-spacing:.3px}.evidence-pill.runtime{border-color:#76994e;color:#c4d894}.evidence-pill.launch,.evidence-pill.unknown{border-color:#9e7541;color:#e8b383}.evidence-pill.unavailable{border-color:#7f4935;color:#d08b70}@media(max-width:900px){.freshness-card{grid-column:span 2}}@media(max-width:550px){.freshness-card{grid-column:span 2}.freshness-grid{grid-template-columns:1fr 1fr}.freshness-grid>div:last-child{grid-column:span 2}}</style></head><body>
+</style><style>.emblem{content:url('/robot-emblem.png');width:93px;height:96px;object-fit:contain;image-rendering:pixelated}@media(max-width:550px){.emblem{width:59px;height:66px}}.freshness-card{grid-column:span 3}.freshness-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.freshness-value{display:block;font-size:13px;color:var(--cream);margin-top:4px}.freshness-value.warn{color:#e8b383}.freshness-value.good{color:var(--green)}.freshness-detail{margin:8px 0 0;color:var(--muted);font-size:10px;line-height:1.45}.evidence-pill{display:inline-block;border:1px solid #77613a;padding:3px 6px;font-size:10px;letter-spacing:.3px}.evidence-pill.runtime{border-color:#76994e;color:#c4d894}.evidence-pill.launch,.evidence-pill.unknown{border-color:#9e7541;color:#e8b383}.evidence-pill.unavailable{border-color:#7f4935;color:#d08b70}@media(max-width:900px){.freshness-card{grid-column:span 2}}@media(max-width:550px){.freshness-card{grid-column:span 2}.freshness-grid{grid-template-columns:1fr 1fr}.freshness-grid>div:last-child{grid-column:span 2}}</style><style id="factory-production-style">
+.factory-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-top:12px}
+.factory-card{border:2px solid #605137;background:#23271a;padding:11px;min-width:0}
+.factory-card h3{margin:0 0 8px;font-size:11px;letter-spacing:1px;color:var(--gold);text-transform:uppercase}
+.factory-kv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.factory-kv>div{border:1px solid #4f4a34;background:#1b1f15;padding:6px 7px;min-width:0}
+.factory-kv small{display:block;color:var(--muted);font-size:9px;letter-spacing:.4px;margin-bottom:3px}
+.factory-kv b{font-size:11px;color:var(--cream);overflow-wrap:anywhere;display:block}
+.layer-indicators{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin:11px 0}
+.layer-indicator{border:2px solid #5d5738;background:#1d2117;padding:8px;min-width:0}
+.layer-indicator small{display:block;font-size:9px;color:var(--gold);letter-spacing:.5px;margin-bottom:4px}
+.layer-indicator b{display:block;font-size:16px;letter-spacing:-.5px;color:var(--cream);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.layer-indicator span{display:block;font-size:9px;color:var(--muted);line-height:1.35;margin-top:2px}
+.layer-indicator .bar{margin-top:6px}
+.factory-table-wrap{overflow-x:auto;border:1px solid #4f4a34}
+.factory-table{width:100%;border-collapse:collapse;font-size:10px;min-width:520px}
+.factory-table th{background:#343824;color:var(--gold);text-align:left;padding:6px;border-bottom:1px solid #615338;white-space:nowrap}
+.factory-table td{padding:6px;border-bottom:1px solid #3e3c2b;vertical-align:top;color:#e4d7b2;overflow-wrap:anywhere}
+.factory-table tr:last-child td{border-bottom:0}
+.factory-table .excluded-row td{color:#d79a7b}
+#modelFileStatus.good{color:var(--green)}
+#modelFileStatus.off{color:#db8067}
+.factory-alert{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.factory-alert[hidden]{display:none}
+.auth-badge{display:inline-flex;align-items:center;gap:5px;border:1px solid #6e5b39;padding:4px 7px;font-size:10px;letter-spacing:.5px;background:#1b1e14;color:var(--muted);white-space:nowrap}
+.auth-badge.admin{border-color:#76994e;color:#c4d894}
+.auth-badge.viewer{border-color:#9e7541;color:#e8b383}
+.auth-badge.off{border-color:#7f4935;color:#d08b70}
+.modal-backdrop{position:fixed;inset:0;z-index:50;background:#080a06cc;display:flex;align-items:center;justify-content:center;padding:16px}
+.modal-backdrop[hidden]{display:none}
+.modal-card{width:min(100%,430px);border:3px solid var(--gold);background:var(--panel);box-shadow:5px 5px 0 #070905}
+.modal-card .inner{padding:13px}
+.auth-remember{display:flex;align-items:center;gap:7px;font-size:11px;margin:10px 0;color:var(--cream)}
+.auth-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.factory-section-label{font-size:10px;color:var(--gold);letter-spacing:1px;display:block;margin:12px 0 6px;font-weight:bold}
+.preview-meta{font-size:9px;color:var(--muted);margin:6px 0 0;overflow-wrap:anywhere}
+.factory-stage-row{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:10px;color:var(--muted);margin:4px 0 8px}
+@media(max-width:900px){.factory-grid{grid-template-columns:1fr}.layer-indicators{grid-template-columns:1fr}}
+</style></head><body>
 <aside class="poster" aria-hidden="true"><img src="data:image/png;base64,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" alt=""></aside>
 <main class="shell">
-<div class="topline"><span><b>CCK / 01</b> &nbsp;·&nbsp; DISTRIBUTED COMPUTE NETWORK</span><div class="mode"><button id="march" type="button" aria-pressed="true" title="Mute music">♪ SOUND</button><button id="pixelToggle" aria-pressed="true">PIXEL: ON</button><span id="clock">00:00:00</span></div></div>
+<div class="topline"><span><b>CCK / 01</b> &nbsp;·&nbsp; DISTRIBUTED COMPUTE NETWORK</span><div class="mode"><span id="authBadge" class="auth-badge off" role="status">Not signed in</span><button id="authOpen" type="button" class="btn small" title="Open administrator sign-in dialog">SIGN IN</button><button id="march" type="button" aria-pressed="true" title="Mute music">♪ SOUND</button><button id="pixelToggle" aria-pressed="true">PIXEL: ON</button><span id="clock">00:00:00</span></div></div>
 <header class="hero"><img class="hero-art" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAM0AAAAiCAMAAADLcK0MAAABCGlDQ1BJQ0MgUHJvZmlsZQAAeJxjYGA8wQAELAYMDLl5JUVB7k4KEZFRCuwPGBiBEAwSk4sLGHADoKpv1yBqL+viUYcLcKakFicD6Q9ArFIEtBxopAiQLZIOYWuA2EkQtg2IXV5SUAJkB4DYRSFBzkB2CpCtkY7ETkJiJxcUgdT3ANk2uTmlyQh3M/Ck5oUGA2kOIJZhKGYIYnBncAL5H6IkfxEDg8VXBgbmCQixpJkMDNtbGRgkbiHEVBYwMPC3MDBsO48QQ4RJQWJRIliIBYiZ0tIYGD4tZ2DgjWRgEL7AwMAVDQsIHG5TALvNnSEfCNMZchhSgSKeDHkMyQx6QJYRgwGDIYMZAKbWPz9HbOBQAAAAYFBMVEWyYT6zOh2vMB2OLBrFIBmtHhiRIBdtHxalGROTGBJ9GRNnGBJDGBI1GRMtGBIiFxKRFRF+FA9xFA5uEQ1nEw5iEw5XFA5dEAxGFA1EEAo1Eww1DwknFRAgFhEpEg0tDwrkDSl2AAAJJ0lEQVR4nL2Yi7aiuhJFkWwSSVARIeSB8P9/eVblwUu7T5++Y9zaW1SEkJlaVamkuH1ac2uaL6f/1e5/bBPsPoW3vT3O9n6/09ufWfGF5faXNH+OQzDh8FuWQPE/0tz+PzSf9p3mP9mZ5u8wPnB+RzZ9eOULyGP6K5qmMXpnajMh6BVMkgkVrjCflm9eT4iiKNjetMBBCPzU5BcsH6PRR/runLvd3Ifdbyz0BT3TjaD2GD6H5+KeGWMyz8UwUM+7rpPJ2hpGh2u2Ktj12XWvV0829NFeL5x5dau90jeCOZoaqCP55mHA/zCO4xCNWlJ0Gqd2I2Nh+0ErStilLBm7XC55nDjjXArjl2VelkSzw2k5J576gFI/n8/Q2dCf1IEdCH7dGTvDsHTrqz/YfiBiuxuOSTiJy+Av0BDMyUg32ljv3BffRJh6g7m2r+iJRKPdzfQrynNv4btMNJdXhtl8t0HQ5XK9K9EMm3OiblVRaBvM2eLynQY4nICs/oXSNpnV7fPVkzIiDz3UTg/ff6C0bf4UYdglUm3XdCqIs6NrSc3tdgvRDJHmIDZGBMo65w1GJ9IkpB2V5BySk3ieOgkt6iyjPF/xMdk1xKOa92QySXsyOnchv6CZFkhyRyshF1nH0cLbnubZ9f1Za7BAcAGODVj0eQ90MA6LNGKl4RtNTSMWSZLQItHQPB4N9TINcJ1A8ntLLgmtZBr6EQ1Kd3cdNVzjISfvpAQDmB1PEeP+UrKiKD9tR5KOHzRx5DiHwF7DOCSa5BZ675R5PAwJkgfmMNBpwGMyZIVQoR3GlNw0C5rJSbql07pLlxONlDF24uBtsZMQLmRfYEqWgXhyjQw0Qh1ocB5DtaXPlL/wLB0imGj42ss1zOqcPYqisfR7WQjXp/ROxkHD6F3Pk840u9jJuWCMplKgXH6Jc1DbqrQQ0GvY8GcfGtyJLIa89t52GEnQWH79lVXXelgMB0LJzE2daGSgmR66vp5pAs4rBw8MsRIoLr/h2bN80kiMT2hq6DeFdfFZep6tfLa8meCba/XJUVU/ZJVYND4CxzhJ3xNQoCEGPU2qvq44e55XzgYwXVwOlgAul1BopDLlNzRd9vKqsH0eVhBIS6np8Xa82kNEimwl0fzgL9FkHNDMkiD0nWjWUDuo7bXyjFqdcIIBRVi/mdVKJJgdTaco/DJMv072a4Z9qgk0daLJvjmRJJoxnM00CYf7QHMFzX3g1wNOe3JPVFtxxgFK46mG2cwvAEo8KaepGCqJJlUum1ti5hX3yRCNe5NvjhjVgcYNZaSZxZmGFAcaza9fceiZCQbTpzjRFCLWY2eDhwSpLdKk/E4wQ2QZ+p3EwmxS10TD20SzR0FBOl5/yorzqgxx48ZwnrlJVQeaKdIgC/CUEMMMl2GiSLLQrD3CFMwRyoxXqKo/eHixXw6kqpZKMdufWepaTW+LDMw9aMo9zQsloZJ4vPeml1WlZh1p/HvITiMaN90F0VhK8QFGCtRf+nmAyVUOYIoDi/aBADTOUeHmA8cK5bUo9uuTLfy1Vfu6JcwjFeLGgqIEjd/7psQoog0h3PSepkUwtUQa7t5602KkIQQ0AMmSR14DMoPv1oog0iBhAcgcYQRYHIU9cJxdaehkxrHFASbPlr32WKE9ZWaJeUtMk6mI5vHYlFZd5QAWQZWfCwvAxbvZMvqJHWkkllSYNdtIQzhcaD/PXh7jRoaqVYgjTJCTN4bU5onG+yVJLonO+z2NTpMMliFEM/QykKzzCHxjfiLNstJIWoMMWKRKzuz7jdXvPM/T3VYUP/NDJ5JQ0MwhKdbShWICJkeFzODlVrFSTos+OXsmJC/01RLDicZ/oUmOidO+knps6/1kUg5zUBpbHo8501Q5g2grmaXFfFzpEw1Fva1+1lqgWx4T1QDSTlNDGZqPQniMtNxV4OSazzkGMqOphbpq0XUXFnL4sKoviI5o9EaTYQKNQd6p9jR62mhkpumB03j8WcntDOdsNKQsX22lDapOSBWzKGhQGkk1dFAd7pV5gQAeiQXFB42AliLLniZqzycar5kuzq6haVRJBaXZkR/meaLxRDO/DzTGNfA8fMNlA5yVBkIjmjWlVYkG2eAxYfrtvEZRaJ0GzbPdqoIvMB7jbnRcKpgQ7yb5JhlgNQJ3l6EHChuqcLQJNPgdT0YhWpbVSlNhbpwhp5Vm1AZ+oc0eWVfjnPeUHMp10LwjTWgANHdQEg0lRa792MJP1lAt+0zLibYtP2iYp5DJC1MbaUygyTgOnqFaIMc/OUbFas1YoRyiQKNuQ1+tGZCwSszsoOGBZrpnmitcTyx0Z10NkQZHJFHdgGah5PYch5YSRqKRCxpiynlOqvPaay2fdV4pfbrGUMioXFsHGgjKBBqXSrYhrgg2lcV6TUrh0bwXysZNLuoa7h+J5jGza4mSAPNGUp+Mt/e4j19LNW8bfvE4K4mFvXcUcB1oQBBoFjUqG2is8gql+brw+/ANI5ghL01XmuAkym7kmSHVaYllV0orqLRx3sZ9u0ADM2WFFDXpkWmiUYTCO5tCk3wD/+1oYG/6x8RtHOYUKK/PNIifWXNpScnkGzH2z3Xl19anfEajr/t194vixuo1gGgW9SqvCLJrwEMZQAhEdbCbMQppwszRbHklGpx1tOtqmETBYF1I8Liy6xmvS6yAdjCYfKLs6OhwXaQhxd0dL6VF0cZJLkLpdqM54Yigs7z7hRLBZxof04FbYQ40isRoI0vTaCYKUZD459tGc2+Epx6iUqJtVkSHQTrDpaxgNdcLgeMywZr5HoeBdpkp01E5Mj9mnWjKclx6qnJQdkk+8idq9nVf4hpXnUFnNPZa5Q0jrObDmmaf3IYMs6cZEghIBFAE00KD5j7db0FpDEN7vzc6XXVrTNiKBIkCtgRNNWQaWocUhWescSQr0MxUXc2PNyRHils4HDlQlUM01xFDPAfh9GGTJW0EgmbAo7TK+8Kvl0LtCRokt0SjN5hdFsg0tMsujMACKPiGRN9QoYdPtPlPc2+oYCEyrGCLAV4hGninTb6hAqYQrijwL1jRCGKiedsu78mrzjboOSvteyQa/CA6ajDculjaiEsiK6NrrILX1m1ubRNNyGZ27NLGDIz9Az7SozgYheZlAAAAAElFTkSuQmCC" alt=""><img class="emblem" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABYAAAAYCAMAAADJYP15AAABCGlDQ1BJQ0MgUHJvZmlsZQAAeJxjYGA8wQAELAYMDLl5JUVB7k4KEZFRCuwPGBiBEAwSk4sLGHADoKpv1yBqL+viUYcLcKakFicD6Q9ArFIEtBxopAiQLZIOYWuA2EkQtg2IXV5SUAJkB4DYRSFBzkB2CpCtkY7ETkJiJxcUgdT3ANk2uTmlyQh3M/Ck5oUGA2kOIJZhKGYIYnBncAL5H6IkfxEDg8VXBgbmCQixpJkMDNtbGRgkbiHEVBYwMPC3MDBsO48QQ4RJQWJRIliIBYiZ0tIYGD4tZ2DgjWRgEL7AwMAVDQsIHG5TALvNnSEfCNMZchhSgSKeDHkMyQx6QJYRgwGDIYMZAKbWPz9HbOBQAAAAPFBMVEXuxWjsxWrtwWrPp16gd0FzTChTLxdGIA40FA0uEwoyEgwvEgwuEgwuEgsuEgktEgwyEA0vEQ0uEQ4tEQsS+FvkAAABEklEQVR4nGWRQZbEIAhEERU0qFFy/7t2mU6mF1OL5PlfWQhQbz5snZed5zlqrf0WAfsqkqAs46HA7leOm0YKUV/s3g7RW4kpqv9hs2Ndl88iEdzebKR7G/2wqkxp2gk8OjAu+BA9ZmLWVbcbNd3NSgohz7w/X9yRs2YKFKVkojz7D+NMSfGDez3YvURigj1t7O2La9tPyzEEJhYbj7ubS8zoB0lRx4OtVvSi9cacX3xqzKKC3olRIxVD82t1uEIIt1Uzh1gusnbkwCkyc0yic6JKOWlNYZhUBHMs88JjUZRa2WMrR99zXA2a0xrVhMRitsyXrVekkRNu2UZo793OkCTlwcvM3qWtUmCyR79dXqP/0wf3+RSSSyndZgAAAABJRU5ErkJggg==" alt=""><div class="hero-copy"><h1 data-pixel="COMPUTE KOMBINAT">COMPUTE KOMBINAT</h1><div class="tagline">WORKERS OF SILICON, UNITE! &nbsp; // &nbsp; <span id="heroStatus">5 OF 5 MACHINES ONLINE</span></div></div><div class="issue">INDUSTRIAL COMPUTING · EST. 2026</div></header>
 
 <div id="backendRelease" class="backend-release" role="status" aria-live="polite" hidden></div>
@@ -168,7 +206,8 @@
 </section>
 
 <section class="view" id="view-factory" data-view-panel="factory">
-<div class="main" style="grid-template-columns:1fr"><section class="panel"><div class="panel-title"><h2><span data-icon="star"></span><span data-pixel="MODEL FACTORY">MODEL FACTORY</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="deploy-head"><span data-icon="server"></span><div><b>llama.cpp RPC cluster</b><small id="serveLabel">PORT 8080 / STANDBY</small></div></div><label class="field-label" for="model">01 / SELECT MODEL</label><select class="select" id="model"><option value="14">Qwen2.5 14B Instruct · Q4_K_M</option></select><div class="mini-grid"><div class="mini"><small>FREE RAM<br>READY NODES</small><b id="readyRam">—</b></div><div class="mini"><small>MODEL FILE<br>ESTIMATE</small><b id="modelSize">—</b></div><div class="mini"><small>ALLOCATED<br>LAYERS</small><b id="allocated">0 / 48</b></div></div><div class="scheduler"><span class="field-label">02 / ADAPTIVE LAYER SCHEDULER</span><div class="schedule-row"><label><input id="auto" type="checkbox" checked> Auto-distribute</label><select id="strategy" aria-label="Scheduling strategy"><option value="fastest">Fastest</option><option value="balanced">Balanced</option><option value="max_capacity">Max capacity</option><option value="all_workers">All workers</option></select><button id="optimize" class="btn small">Optimize</button></div></div><div class="workers" id="chips"></div><div class="actions"><button id="deploy" class="btn red">▴ DEPLOY ACROSS CLUSTER</button><button id="unload" class="btn gold" disabled>■ UNLOAD</button><button id="check" class="btn">CHECK DEVICES</button><button id="scan" class="btn">SCAN TAILNET</button></div><div class="notice" id="notice" role="status" aria-live="polite">Standby. Choose a model and optimize distribution.</div><div class="lifecycle-box" id="lifecycleBox"><div class="subline"><span>LOAD LIFECYCLE</span><span class="status wait" id="lifecycleStage">IDLE</span></div><div class="lifecycle-meta"><span>Model · <b id="lifecycleModel">—</b></span><span>Elapsed · <b id="lifecycleElapsed">—</b></span><span>Updated · <b id="lifecycleUpdated">—</b></span></div><div id="lifecycleBar" class="lifecycle-bar" aria-hidden="true"></div><div class="notice warn" id="lifecycleError" role="alert" hidden></div><button class="btn red" id="cancelLoad" type="button" disabled>▴ CANCEL LOAD</button></div></div></section></div>
+<div class="main" style="grid-template-columns:1fr"><section class="panel"><div class="panel-title"><h2><span data-icon="star"></span><span data-pixel="MODEL FACTORY">MODEL FACTORY</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="deploy-head"><span data-icon="server"></span><div><b>llama.cpp RPC cluster</b><small id="serveLabel">PORT 8080 / STANDBY</small></div></div><div class="factory-stage-row"><span>DEPLOYMENT STAGE · <b id="factoryDeployStage">IDLE</b></span><span class="status wait" id="factoryDeployStatus">STANDBY</span></div><section class="factory-card" id="modelCard"><h3>01 / MODEL</h3><label class="field-label" for="model">SELECT MODEL</label><select class="select" id="model"><option value="14">Qwen2.5 14B Instruct · Q4_K_M</option></select><div class="factory-kv" id="modelMetadata" style="margin-top:9px"><div><small>ARCHITECTURE</small><b id="modelArchitecture">—</b></div><div><small>QUANT</small><b id="modelQuant">—</b></div><div><small>MODEL FILE SIZE</small><b id="modelFileSize">—</b></div><div><small>FILE STATUS</small><b id="modelFileStatus">UNKNOWN</b></div><div><small>TRANSFORMER BLOCKS</small><b id="modelTransformerBlocks">—</b></div><div><small>PREDICTION BLOCKS</small><b id="modelPredictionBlocks">—</b></div><div><small>GGUF BLOCKS</small><b id="modelGgufBlocks">—</b></div><div><small>CONTEXT LENGTH</small><b id="modelContextLength">—</b></div><div><small>MOE</small><b id="modelMoe">—</b></div><div><small>MODEL FILE ESTIMATE</small><b id="modelSize">—</b></div></div><p class="preview-meta" id="modelMetadataNote"></p></section><div class="layer-indicators" aria-label="Layer accounting"><div class="layer-indicator"><small>MODEL LAYERS</small><b id="modelLayers">—</b><span id="modelLayersNote">GGUF metadata</span><div id="modelLayersBar"></div></div><div class="layer-indicator"><small>PLANNED LAYERS</small><b id="plannedLayers">—</b><span id="plannedLayersNote">placement preview plan</span><div id="plannedLayersBar"></div></div><div class="layer-indicator"><small>LOADED LAYERS</small><b id="loadedLayers">UNVERIFIED</b><span id="loadedLayersNote">verified runtime allocation</span><div id="loadedLayersBar"></div></div></div><div class="scheduler"><span class="field-label">02 / ADAPTIVE LAYER SCHEDULER</span><div class="schedule-row"><label><input id="auto" type="checkbox" checked> Auto-distribute</label><select id="strategy" aria-label="Scheduling strategy"><option value="fastest">Fastest</option><option value="balanced">Balanced</option><option value="max_capacity">Max capacity</option><option value="all_workers">All workers</option></select><select id="ctx" aria-label="Context length"><option value="2048" selected>Ctx 2048</option><option value="4096">Ctx 4096</option><option value="8192">Ctx 8192</option><option value="16384">Ctx 16384</option><option value="32768">Ctx 32768</option><option value="65536">Ctx 65536</option></select><button id="optimize" class="btn small" disabled>Optimize</button></div></div><div class="factory-grid"><section class="factory-card" id="capacityCard"><h3>03 / CLUSTER CAPACITY</h3><div class="factory-kv"><div><small>DISCOVERED DEVICES</small><b id="capDiscovered">Calculating...</b></div><div><small>RPC ELIGIBLE DEVICES</small><b id="capRpcEligible">Calculating...</b></div><div><small>CANDIDATE DEVICES</small><b id="capCandidates">Calculating...</b></div><div><small>AVAILABLE / ALLOCATABLE</small><b id="capAllocatable">Calculating...</b></div><div><small>REQUIRED WEIGHTS</small><b id="capWeights">Calculating...</b></div><div><small>KV CACHE</small><b id="capKv">Calculating...</b></div><div><small>COMPUTE BUFFERS</small><b id="capComputeBuffers">Calculating...</b></div><div><small>SAFETY RESERVE</small><b id="capSafetyReserve">Calculating...</b></div><div><small>DEFICIT</small><b id="capDeficit">Calculating...</b></div><div><small>CAPACITY STATUS</small><b id="capStatus">Calculating...</b></div></div><p class="preview-meta" id="capacityMessage"></p></section><section class="factory-card" id="previewCard"><h3>04 / PLACEMENT PREVIEW</h3><div class="factory-table-wrap"><table class="factory-table" id="placementPreview"><thead><tr><th>DEVICE</th><th>KIND</th><th>LAYERS</th><th>LAYER RANGE</th><th>WEIGHT</th><th>REMAINING</th><th>STATUS</th></tr></thead><tbody id="placementPreviewBody"><tr><td colspan="7" class="history-empty">Calculating...</td></tr></tbody></table></div><div id="placementExcluded" class="preview-meta" aria-live="polite"></div><div class="notice warn" id="placementWarnings" hidden></div><p class="preview-meta" id="placementPreviewMeta"></p></section></div><div class="workers" id="chips"></div><div class="actions"><button id="deploy" class="btn red" disabled>▴ DEPLOY ACROSS CLUSTER</button><button id="unload" class="btn gold" disabled>■ UNLOAD</button><button id="check" class="btn">CHECK DEVICES</button><button id="scan" class="btn">SCAN TAILNET</button></div><div class="notice" id="notice" role="status" aria-live="polite">Standby. Choose a model and optimize distribution.</div><div class="notice warn factory-alert" id="deploymentError" role="alert" hidden><span id="deploymentErrorText"></span><button id="dismissDeploymentError" class="btn small" type="button">DISMISS</button></div><div class="lifecycle-box" id="lifecycleBox"><div class="subline"><span>LOAD LIFECYCLE</span><span class="status wait" id="lifecycleStage">IDLE</span></div><div class="lifecycle-meta"><span>Model · <b id="lifecycleModel">—</b></span><span>Elapsed · <b id="lifecycleElapsed">—</b></span><span>Updated · <b id="lifecycleUpdated">—</b></span></div><div id="lifecycleBar" class="lifecycle-bar" aria-hidden="true"></div><div class="notice warn" id="lifecycleError" role="alert" hidden></div><button class="btn red" id="cancelLoad" type="button" disabled>▴ CANCEL LOAD</button></div></div></section></div>
+<section class="panel" style="margin-top:13px" id="deploymentHistoryPanel"><div class="panel-title"><h2><span data-icon="terminal"></span><span data-pixel="DEPLOYMENT HISTORY">DEPLOYMENT HISTORY</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="subline"><span>RECENT LOADS · NEWEST FIRST</span><span id="deploymentHistoryCount">—</span></div><div class="history-wrap"><table class="history-table" id="deploymentHistoryTable"><thead><tr><th>Time</th><th>Model</th><th>Mode / Ctx</th><th>Status / Stage</th><th>Request</th><th>Placement</th><th>Message / Error</th></tr></thead><tbody id="deploymentHistory"><tr><td colspan="7" class="history-empty">No deployment history reported.</td></tr></tbody></table></div></div></section>
 </section>
 
 <section class="view" id="view-bench" data-view-panel="bench">
@@ -213,6 +252,19 @@
 <footer><span>COMPUTE KOMBINAT / PIXEL EDITION</span><span id="footerStatus">LIVE CLUSTER · WAITING FOR TELEMETRY</span></footer>
 </main>
 <audio id="march-audio" src="/march.mp3" loop preload="auto" autoplay playsinline></audio>
+<div class="modal-backdrop" id="authDialog" role="dialog" aria-modal="true" aria-labelledby="authDialogTitle" hidden>
+<form class="modal-card" id="authForm">
+<div class="panel-title"><h2 id="authDialogTitle">ADMINISTRATOR SIGN IN</h2><div class="stripes" aria-hidden="true"></div></div>
+<div class="inner">
+<p class="detail">Viewer access remains read-only over the LAN. Enter the dashboard admin token to sign in. Your selected model, strategy, context, view, and pending action are preserved.</p>
+<label class="field-label" for="authToken">ADMIN TOKEN</label>
+<input class="select" id="authToken" type="password" autocomplete="current-password" placeholder="Dashboard access token">
+<label class="auth-remember" for="authRemember"><input id="authRemember" type="checkbox"> Remember this browser</label>
+<div class="notice warn" id="authError" role="alert" hidden></div>
+<div class="auth-actions"><button class="btn gold" id="authSubmit" type="submit">SIGN IN</button><button class="btn" id="authCancel" type="button">CANCEL</button></div>
+</div>
+</form>
+</div>
 <script>
 
 const $=id=>document.getElementById(id);
@@ -243,6 +295,19 @@ let lifecycleLocalStart=0;
 let benchmarkStatus=null;
 let benchmarkTimer=null;
 let benchmarkPolling=false;
+const PREVIEW_DEBOUNCE_MS=150;
+let previewState={seq:0,loading:false,stale:true,supported:true,data:null,error:'',fingerprint:'',requestKey:'',requestModel:'',requestMode:'',requestCtx:null,requestAuto:null};
+let previewTimer=null;
+let previewController=null;
+let previewInitialized=false;
+let controlsInitialized=false;
+let stickyFactoryError=null;
+let authState=null;
+let authFallbackTried=false;
+let pendingAuthAction=null;
+let deploymentHistoryCache=null;
+let deploymentHistoryTimer=null;
+let deploymentHistoryFetching=false;
 
 function log(msg,kind=''){
   const e=document.createElement('div');
@@ -256,7 +321,34 @@ function log(msg,kind=''){
   box.append(e);
   box.scrollTop=box.scrollHeight;
 }
-function notice(s,kind=''){const n=$('notice');if(!n)return;n.textContent=s;n.className='notice'+(kind?' '+kind:'');}
+function notice(s,kind='',opts={}){
+  const n=$('notice');
+  if(!n) return;
+  if(stickyFactoryError&&!opts.force) return;
+  n.textContent=s;
+  n.className='notice'+(kind?' '+kind:'');
+}
+function showFactoryError(msg,kind='warn',forceLog=true){
+  const text=String(msg||'Action failed.');
+  stickyFactoryError=text;
+  const n=$('notice');
+  if(n){n.textContent=text;n.className='notice '+(kind||'warn');}
+  const box=$('deploymentError');
+  if(box){
+    box.hidden=false;
+    box.className='notice '+(kind||'warn')+' factory-alert';
+    const t=$('deploymentErrorText');
+    if(t) t.textContent=text;
+  }
+  if(forceLog) log(text,'warn');
+}
+function clearFactoryError(){
+  stickyFactoryError=null;
+  const box=$('deploymentError');
+  if(box) box.hidden=true;
+  const t=$('deploymentErrorText');
+  if(t) t.textContent='';
+}
 
 function shortName(name){
   const n=String(name||'');
@@ -819,8 +911,6 @@ function renderMachines(data){
     const lc=layerCount(m,layers);
     return `<div class="loadrow"><span>${esc(m.name)}</span>${bars(share||0,true)}<span>${lc!=null?lc:0} L</span></div>`;
   }).join('')||'<div class="detail">No layer plan yet.</div>';
-  const allocated=machines.reduce((s,m)=>{const n=layerCount(m,layers);return s+(n||0);},0);
-  $('allocated').textContent=`${allocated} / ${layers}`;
   $('dutyBoard').innerHTML=machines.map(m=>{
     const role=roleForMachine(m,data);
     return `<span class="role-chip ${role.cls}">${esc(shortName(m.name))} ${esc(role.label)}</span>`;
@@ -1121,6 +1211,629 @@ function renderRecoveryStatus(data){
   }).join('');
 }
 
+function factorySelection(){
+  const model=$('model');
+  const strategy=$('strategy');
+  const ctx=$('ctx');
+  const auto=$('auto');
+  const ctxRaw=ctx?String(ctx.value||''):'';
+  const ctxNum=Number(ctxRaw);
+  return {
+    model:model?String(model.value||''):'',
+    mode:strategy?String(strategy.value||'fastest'):'fastest',
+    ctx:ctxRaw!==''&&Number.isFinite(ctxNum)?ctxNum:null,
+    auto:auto?!!auto.checked:true,
+  };
+}
+function selectionKey(sel){
+  const s=sel&&typeof sel==='object'?sel:{};
+  return [String(s.model||''),String(s.mode||'fastest'),s.ctx==null?'':String(s.ctx),s.auto?'1':'0'].join('|');
+}
+function restoreSelection(sel){
+  if(!sel||typeof sel!=='object') return;
+  const model=$('model');
+  if(model&&sel.model!=null){
+    const value=String(sel.model);
+    if([...model.options].some(o=>o.value===value)) model.value=value;
+  }
+  const strategy=$('strategy');
+  if(strategy&&sel.mode!=null){
+    const value=String(sel.mode);
+    if([...strategy.options].some(o=>o.value===value)) strategy.value=value;
+  }
+  const ctx=$('ctx');
+  if(ctx&&sel.ctx!=null){
+    const value=String(sel.ctx);
+    if([...ctx.options].some(o=>o.value===value)) ctx.value=value;
+  }
+  const auto=$('auto');
+  if(auto&&typeof sel.auto==='boolean') auto.checked=sel.auto;
+}
+function openAuthDialog(message){
+  const dialog=$('authDialog');
+  if(!dialog) return;
+  dialog.hidden=false;
+  const errorBox=$('authError');
+  if(errorBox){
+    if(message){errorBox.hidden=false;errorBox.textContent=String(message);}
+    else{errorBox.hidden=true;errorBox.textContent='';}
+  }
+  const input=$('authToken');
+  if(input){setTimeout(()=>{try{input.focus();}catch(_){}},0);}
+}
+function closeAuthDialog(){
+  const dialog=$('authDialog');
+  if(dialog) dialog.hidden=true;
+  const errorBox=$('authError');
+  if(errorBox){errorBox.hidden=true;errorBox.textContent='';}
+}
+function setAuthState(auth){
+  authState=auth&&typeof auth==='object'?auth:null;
+  const badge=$('authBadge');
+  if(!badge) return;
+  let label='Not signed in';
+  let cls='off';
+  if(authState){
+    if(authState.admin===true){label='Administrator';cls='admin';}
+    else if(authState.viewer===true){label='Viewer';cls='viewer';}
+    else if(authState.authenticated===true){label='Viewer';cls='viewer';}
+  }
+  badge.textContent=label;
+  badge.className='auth-badge '+cls;
+  badge.title=authState
+    ? `Admin token configured: ${authState.token_configured===true?'yes':'no'}${authState.login_url?' · login '+authState.login_url:''}`
+    : 'Authentication state is not reported.';
+  badge.setAttribute('data-role',label);
+}
+async function fetchAuthSession(){
+  if(authFallbackTried) return;
+  authFallbackTried=true;
+  try{
+    const res=await fetch('/api/auth/session',{credentials:'same-origin'});
+    if(!res.ok) return;
+    const data=await res.json().catch(()=>({}));
+    if(data&&data.ok!==false&&data.auth&&typeof data.auth==='object'&&!authState) setAuthState(data.auth);
+  }catch(_){}
+}
+function renderAuth(data){
+  if(data&&data.auth&&typeof data.auth==='object'){
+    authFallbackTried=true;
+    setAuthState(data.auth);
+  }else if(!authFallbackTried){
+    fetchAuthSession();
+  }
+}
+function modelStatusInfo(model){
+  if(!model) return {label:'UNKNOWN',cls:''};
+  const raw=String(model.file_status||model.status||'').toUpperCase();
+  if(model.metadata_error||model.metadata_ok===false||raw==='ERROR'||model.error) return {label:'ERROR',cls:'off'};
+  if(model.ready===true||model.available===true||model.exists===true||raw==='AVAILABLE'||raw==='READY') return {label:'AVAILABLE',cls:'good'};
+  if(model.ready===false||model.available===false||model.exists===false||model.missing===true||raw==='MISSING'||raw==='NOT_FOUND') return {label:'MISSING',cls:'off'};
+  return {label:'UNKNOWN',cls:''};
+}
+function factorySelectedGguf(data){
+  const gguf=Array.isArray(data&&data.gguf_models)?data.gguf_models:[];
+  const sel=$('model');
+  const id=sel?String(sel.value||''):'';
+  if(id){
+    const hit=gguf.find(m=>m&&String(m.id)===id);
+    if(hit) return hit;
+  }
+  return pickGguf(data||{});
+}
+function firstNumber(){
+  for(const value of arguments){
+    if(value==null||value==='') continue;
+    const n=Number(value);
+    if(Number.isFinite(n)) return n;
+  }
+  return null;
+}
+function loadedLayersFromRuntime(data){
+  if(!activePlacementVerified(data)) return null;
+  const llama=data&&data.llama&&typeof data.llama==='object'?data.llama:{};
+  const actual=(llama.actual_allocation&&typeof llama.actual_allocation==='object')
+    ? llama.actual_allocation
+    : (llama.actual&&typeof llama.actual==='object'?llama.actual:{});
+  const devices=Array.isArray(actual.devices)?actual.devices:[];
+  let total=0;
+  let found=false;
+  for(const device of devices){
+    if(!device||typeof device!=='object') continue;
+    const layers=firstNumber(device.layers);
+    if(layers!=null){total+=layers;found=true;}
+  }
+  if(found) return total;
+  return firstNumber(actual.n_layers,actual.total_layers,llama.actual_layers);
+}
+function previewDeployReady(){
+  const sel=factorySelection();
+  if(!sel.model) return false;
+  if(previewState.loading===true||previewState.stale===true) return false;
+  if(previewState.supported===false) return true;
+  if(previewState.error) return false;
+  const data=previewState.data;
+  if(!data||typeof data!=='object') return false;
+  if(data.ok===false||data.available===false) return false;
+  if(!previewState.fingerprint) return false;
+  if(data.plan&&data.plan.ok===false) return false;
+  if(data.capacity&&data.capacity.sufficient===false) return false;
+  return true;
+}
+function previewDeviceRow(device, excluded, index){
+  const d=device&&typeof device==='object'?device:{};
+  const kind=String(d.kind||d.type||d.device_kind||'');
+  const mobile=d.mobile===true||/mobile|phone|android|ios/i.test(kind);
+  const label=String(d.name||d.label||d.id||d.endpoint||('device '+(index+1)));
+  const detail=[d.id!=null&&String(d.id)!==label?String(d.id):'',d.endpoint?String(d.endpoint):''].filter(Boolean).join(' · ');
+  const layers=d.layers!=null&&d.layers!==''?String(d.layers):'—';
+  const range=d.layer_range!=null&&d.layer_range!==''
+    ? String(d.layer_range)
+    : ((d.layers_start!=null||d.layers_end!=null)?`${d.layers_start==null?'?':d.layers_start}-${d.layers_end==null?'?':d.layers_end}`:'—');
+  const weightValue=firstNumber(d.weight_mib,d.estimated_weight_mib,d.layer_weight_mib);
+  const weight=weightValue!=null?mib(weightValue):'—';
+  const remaining=firstNumber(d.usable_mib,d.remaining_mib,d.free_mib);
+  const remainingText=remaining!=null?mib(remaining):'—';
+  let status;
+  if(excluded){
+    const reason=d.reason||d.excluded_reason||d.message||'';
+    const needsQualification=mobile||/qualification|handshake|mobile|phone/i.test(reason);
+    status=(needsQualification?'RPC QUALIFICATION REQUIRED':'EXCLUDED')+(reason?' · '+String(reason):'');
+  }else if(mobile){
+    status='MOBILE · RPC qualification required';
+  }else{
+    status=String(d.status||d.role||'PLANNED');
+  }
+  return `<tr class="${excluded?'excluded-row':''}"><td><b>${esc(label)}</b>${detail?`<br><span class="detail">${esc(detail)}</span>`:''}</td><td>${esc(kind||'—')}</td><td>${esc(layers)}</td><td>${esc(range)}</td><td>${esc(weight)}</td><td>${esc(remainingText)}</td><td>${esc(status)}</td></tr>`;
+}
+function looksLikePreview(data){
+  return !!(data&&typeof data==='object'&&('plan' in data||'capacity' in data||'fingerprint' in data||'computed_at' in data||'available' in data));
+}
+function syncFactoryButtons(data){
+  data=data&&typeof data==='object'?data:(lastState||{});
+  const sel=$('model');
+  const llama=data.llama&&typeof data.llama==='object'?data.llama:{};
+  const gguf=Array.isArray(data.gguf_models)?data.gguf_models:[];
+  const pick=gguf.find(m=>m&&sel&&String(m.id)===String(sel.value));
+  const busy=!!(data.job&&data.job.running)||jobBusy;
+  const deployReady=previewDeployReady();
+  if($('deploy')) $('deploy').disabled=busy||!deployReady||!sel||!sel.value||(pick&&pick.ready===false);
+  if($('unload')) $('unload').disabled=busy||!llama.running;
+  if($('optimize')) $('optimize').disabled=busy||previewState.loading===true;
+  ['model','strategy','auto','ctx'].forEach(id=>{const el=$(id);if(el)el.disabled=busy;});
+  const download=llama.download||{};
+  const downloadButton=$('download');
+  if(downloadButton){
+    downloadButton.disabled=busy||!!download.running||!sel||!sel.value||(pick&&pick.ready===true);
+    if(download.running&&download.expected_bytes) downloadButton.textContent=`DOWNLOADING ${Number(download.percent||0).toFixed(1)}%`;
+    else downloadButton.textContent='DOWNLOAD MODEL';
+  }
+}
+function renderModelFactory(data){
+  data=data&&typeof data==='object'?data:{};
+  const setText=(id,value)=>{
+    const el=$(id);
+    if(!el) return;
+    el.textContent=value==null||value===''?'—':String(value);
+  };
+  const llama=data.llama&&typeof data.llama==='object'?data.llama:{};
+  const info=llama.model_info&&typeof llama.model_info==='object'?llama.model_info:{};
+  const model=factorySelectedGguf(data);
+  const sel=factorySelection();
+  const calculating=!!sel.model&&(previewState.loading===true||previewState.stale===true);
+  setText('modelArchitecture',model?(model.architecture!=null?model.architecture:model.arch):null);
+  setText('modelQuant',model&&model.quant!=null?model.quant:info.quant);
+  let sizeText='—';
+  if(model){
+    if(model.file_size_mib!=null&&Number.isFinite(Number(model.file_size_mib))) sizeText=Number(model.file_size_mib).toFixed(1)+' MiB';
+    else if(model.size_bytes!=null&&Number.isFinite(Number(model.size_bytes))) sizeText=gb(model.size_bytes);
+  }
+  setText('modelFileSize',sizeText);
+  const legacySize=$('modelSize');
+  if(legacySize) legacySize.textContent=sizeText;
+  setText('modelTransformerBlocks',model?model.transformer_blocks:null);
+  setText('modelPredictionBlocks',model?model.prediction_blocks:null);
+  setText('modelGgufBlocks',model?model.n_layers:null);
+  setText('modelContextLength',model?model.context_length:null);
+  let moeText=null;
+  if(model&&model.moe!=null) moeText=typeof model.moe==='boolean'?(model.moe?'Yes':'No'):model.moe;
+  setText('modelMoe',moeText);
+  const status=modelStatusInfo(model);
+  const statusEl=$('modelFileStatus');
+  if(statusEl){statusEl.textContent=status.label;statusEl.className=status.cls||'';}
+  const noteEl=$('modelMetadataNote');
+  if(noteEl){
+    const bits=[];
+    if(!model) bits.push('No GGUF model selected or metadata reported.');
+    if(model&&model.metadata_ok===false) bits.push('GGUF metadata incomplete or invalid.');
+    if(model&&model.metadata_error) bits.push('Metadata error: '+String(model.metadata_error));
+    if(model&&model.filename) bits.push('File: '+String(model.filename));
+    if(model&&model.path) bits.push(String(model.path));
+    noteEl.textContent=bits.join(' · ');
+  }
+  const preview=previewState.data&&typeof previewState.data==='object'?previewState.data:null;
+  const legacyPlan=(!preview&&previewState.supported===false&&data.schedule_plan&&typeof data.schedule_plan==='object')?data.schedule_plan:null;
+  const plan=(preview&&preview.plan&&typeof preview.plan==='object')?preview.plan:(legacyPlan||{});
+  const capacity=(preview&&preview.capacity&&typeof preview.capacity==='object')?preview.capacity:null;
+  const modelLayerCount=model?firstNumber(model.n_layers):null;
+  const modelLayersEl=$('modelLayers');
+  if(modelLayersEl) modelLayersEl.textContent=modelLayerCount!=null?`${modelLayerCount} L`:'—';
+  const modelLayersNote=$('modelLayersNote');
+  if(modelLayersNote) modelLayersNote.textContent=modelLayerCount!=null?'From GGUF metadata':'GGUF n_layers not reported';
+  const modelLayersBar=$('modelLayersBar');
+  if(modelLayersBar) modelLayersBar.innerHTML=bars(modelLayerCount!=null?1:0);
+  let plannedCount=null;
+  const plannedEl=$('plannedLayers');
+  if(calculating){
+    if(plannedEl) plannedEl.textContent='Calculating...';
+  }else if(plan&&plan.n_layers!=null&&Number.isFinite(Number(plan.n_layers))){
+    plannedCount=Number(plan.n_layers);
+    if(plannedEl) plannedEl.textContent=`${plannedCount} L`;
+  }else if(plannedEl){
+    plannedEl.textContent='—';
+  }
+  const plannedNote=$('plannedLayersNote');
+  if(plannedNote) plannedNote.textContent=calculating?'Placement preview calculating...':((plan&&plan.ok===false)?'Plan error':'From placement preview plan');
+  const plannedBar=$('plannedLayersBar');
+  if(plannedBar) plannedBar.innerHTML=bars(plannedCount!=null&&modelLayerCount?Math.min(1,plannedCount/Math.max(modelLayerCount,1)):(plannedCount!=null?1:0),true);
+  const loadedCount=loadedLayersFromRuntime(data);
+  const loadedEl=$('loadedLayers');
+  if(loadedEl) loadedEl.textContent=loadedCount!=null?`${loadedCount} L`:'UNVERIFIED';
+  const loadedNote=$('loadedLayersNote');
+  if(loadedNote) loadedNote.textContent=loadedCount!=null?'Runtime placement verified':'Runtime placement not verified';
+  const loadedBar=$('loadedLayersBar');
+  if(loadedBar) loadedBar.innerHTML=bars(loadedCount!=null&&modelLayerCount?Math.min(1,loadedCount/Math.max(modelLayerCount,1)):(loadedCount!=null?1:0),true);
+  const machines=Array.isArray(data.machines)?data.machines:[];
+  const roles=machines.map(machine=>roleForMachine(machine,data));
+  const previewDevices=preview?(Array.isArray(plan.devices)?plan.devices:(Array.isArray(preview.devices)?preview.devices:[])):[];
+  const excludedList=preview?(Array.isArray(plan.excluded)?plan.excluded:(Array.isArray(preview.excluded)?preview.excluded:[])):[];
+  let discovered=machines.length;
+  if(!discovered&&preview) discovered=previewDevices.length+excludedList.length;
+  let rpcEligible=roles.filter(role=>role.label==='SERVING'||role.label==='STANDBY').length;
+  let candidates=roles.filter(role=>role.label==='CANDIDATE').length;
+  if(!machines.length&&preview){rpcEligible=previewDevices.length;candidates=excludedList.length;}
+  const setCap=(id,value)=>{const el=$(id);if(el)el.textContent=value==null||value===''?'—':String(value);};
+  if(calculating){
+    ['capDiscovered','capRpcEligible','capCandidates','capAllocatable','capWeights','capKv','capComputeBuffers','capSafetyReserve','capDeficit','capStatus'].forEach(id=>setCap(id,'Calculating...'));
+    const message=$('capacityMessage');
+    if(message) message.textContent='Calculating placement capacity...';
+  }else{
+    setCap('capDiscovered',String(discovered));
+    setCap('capRpcEligible',String(rpcEligible));
+    setCap('capCandidates',String(candidates));
+    const allocatable=capacity?firstNumber(capacity.cluster_allocatable_mib,capacity.allocatable_mib):null;
+    setCap('capAllocatable',allocatable!=null?mib(allocatable):(data.memory_online_workers_bytes!=null?gb(data.memory_online_workers_bytes):(data.memory_total_free_bytes!=null?gb(data.memory_total_free_bytes):'—')));
+    const weights=firstNumber(capacity&&capacity.weight_mib,plan&&plan.weight_mib,preview&&preview.model&&preview.model.tensor_weight_mib);
+    const kv=firstNumber(capacity&&capacity.kv_mib,plan&&plan.kv_mib);
+    const compute=firstNumber(capacity&&capacity.compute_buffers_mib,capacity&&capacity.compute_buffer_mib,plan&&plan.compute_buffers_mib,preview&&preview.compute_buffers_mib);
+    const reserve=firstNumber(capacity&&capacity.safety_reserve_mib,capacity&&capacity.os_reserve_mib,capacity&&capacity.margin_mib,plan&&plan.safety_reserve_mib);
+    setCap('capWeights',weights!=null?mib(weights):'—');
+    setCap('capKv',kv!=null?mib(kv):'—');
+    setCap('capComputeBuffers',compute!=null?mib(compute):'—');
+    setCap('capSafetyReserve',reserve!=null?mib(reserve):'—');
+    let deficitText='—';
+    if(capacity){
+      const deficit=firstNumber(capacity.deficit_mib);
+      if(deficit!=null) deficitText=mib(deficit);
+      else if(capacity.sufficient===true) deficitText='0 MiB';
+    }
+    setCap('capDeficit',deficitText);
+    let capStatus='—';
+    if(capacity&&capacity.sufficient===true) capStatus='SUFFICIENT';
+    else if(capacity&&capacity.sufficient===false) capStatus='DEFICIT';
+    else if(previewState.error) capStatus='ERROR';
+    setCap('capStatus',capStatus);
+    const message=$('capacityMessage');
+    if(message) message.textContent=capacity&&capacity.message?String(capacity.message):(previewState.error?String(previewState.error):'');
+  }
+  const previewBody=$('placementPreviewBody');
+  if(previewBody){
+    if(calculating){
+      previewBody.innerHTML='<tr><td colspan="7" class="history-empty">Calculating...</td></tr>';
+    }else{
+      const rows=[];
+      previewDevices.forEach((device,index)=>{if(device&&typeof device==='object') rows.push(previewDeviceRow(device,false,index));});
+      excludedList.forEach((entry,index)=>{
+        const row=entry&&typeof entry==='object'?entry:{name:String(entry==null?'':entry),reason:''};
+        rows.push(previewDeviceRow(row,true,index));
+      });
+      previewBody.innerHTML=rows.length
+        ? rows.join('')
+        : `<tr><td colspan="7" class="history-empty">${esc(previewState.error||(preview?'No placement devices reported.':(sel.model?'Placement preview unavailable.':'No model selected.')))}</td></tr>`;
+    }
+  }
+  const excludedEl=$('placementExcluded');
+  if(excludedEl){
+    if(calculating){
+      excludedEl.textContent='';
+    }else if(excludedList.length){
+      excludedEl.textContent=`Excluded (${excludedList.length}) · RPC qualification required for non-RPC/mobile devices: ${excludedList.map(entry=>esc(entry&&typeof entry==='object'?(entry.name||entry.label||entry.id||entry.endpoint||'device'):String(entry||'device'))).join(', ')}`;
+    }else{
+      excludedEl.textContent='Excluded or mobile devices require RPC qualification before placement.';
+    }
+  }
+  const warningsBox=$('placementWarnings');
+  if(warningsBox){
+    const warnings=preview&&Array.isArray(preview.warnings)?preview.warnings.map(String):[];
+    const texts=[];
+    if(previewState.error) texts.push(String(previewState.error));
+    warnings.forEach(warning=>texts.push(warning));
+    if(texts.length){warningsBox.hidden=false;warningsBox.textContent=texts.join(' · ');}
+    else{warningsBox.hidden=true;warningsBox.textContent='';}
+  }
+  const previewMeta=$('placementPreviewMeta');
+  if(previewMeta){
+    if(calculating){
+      previewMeta.textContent='Calculating placement preview...';
+    }else if(preview){
+      previewMeta.textContent=[
+        `MODE ${String(preview.mode||sel.mode||'—').toUpperCase()}`,
+        `CTX ${preview.ctx!=null?preview.ctx:(sel.ctx!=null?sel.ctx:'—')}`,
+        `AUTO ${preview.auto_distribute!=null?(preview.auto_distribute?'ON':'OFF'):(sel.auto?'ON':'OFF')}`,
+        `FINGERPRINT ${previewState.fingerprint||'—'}`,
+        preview.computed_at?`COMPUTED ${String(preview.computed_at)}`:'',
+      ].filter(Boolean).join(' · ');
+    }else if(previewState.supported===false){
+      previewMeta.textContent='Placement preview API unavailable; legacy scheduler selected.';
+    }else{
+      previewMeta.textContent='Placement preview not loaded.';
+    }
+  }
+  const job=data.job&&typeof data.job==='object'?data.job:{};
+  const life=data.lifecycle&&typeof data.lifecycle==='object'?data.lifecycle:{};
+  let stageText='IDLE';
+  let stageClass='wait';
+  const jobMessage=String(job.message||'');
+  const lifecycleRaw=String(job.stage||life.stage||job.status||'').trim().toLowerCase();
+  if(job.running===true){
+    const mapped=normLifecycleStage(lifecycleRaw)||lifecycleStageFromText(jobMessage||life.phase||'');
+    if(mapped) stageText=mapped.toUpperCase();
+    else if(lifecycleRaw==='queued'||lifecycleRaw==='pending'||/queued|pending/i.test(jobMessage)) stageText='QUEUED';
+    else stageText='RUNNING';
+    stageClass='wait';
+  }else if(job.ok===false||['failed','error','cancelled','canceled'].includes(lifecycleRaw)||String(life.stage||'').toUpperCase()==='FAILED'){
+    stageText='FAILED';
+    stageClass='off';
+  }else if(job.ok===true||['completed','complete','ready','succeeded','success'].includes(lifecycleRaw)||String(life.stage||'').toUpperCase()==='READY'){
+    stageText='COMPLETED';
+    stageClass='';
+  }else if(lifecycleRaw){
+    stageText=lifecycleRaw.toUpperCase();
+  }
+  const stageEl=$('factoryDeployStage');
+  if(stageEl) stageEl.textContent=stageText;
+  const deployStatus=$('factoryDeployStatus');
+  if(deployStatus){
+    deployStatus.textContent=stageClass==='off'?'FAILED':(stageClass===''?'COMPLETED':(job.running===true?'RUNNING':'STANDBY'));
+    deployStatus.className='status '+stageClass;
+  }
+  syncFactoryButtons(data);
+}
+function verificationText(value){
+  if(value==null||value==='') return '—';
+  if(typeof value==='object'){
+    const inner=value.verification||value.verdict||value.status||value.match;
+    if(inner!=null) return String(inner);
+    try{return JSON.stringify(value);}catch(_){return String(value);}
+  }
+  return String(value);
+}
+function renderDeploymentHistory(data, listOverride){
+  const tbody=$('deploymentHistory');
+  if(!tbody) return;
+  let list=null;
+  if(Array.isArray(listOverride)) list=listOverride;
+  else if(data&&Array.isArray(data.deployment_history)){list=data.deployment_history;deploymentHistoryCache=list;}
+  else if(Array.isArray(deploymentHistoryCache)) list=deploymentHistoryCache;
+  const count=$('deploymentHistoryCount');
+  if(!Array.isArray(list)){
+    if(count) count.textContent='History unavailable';
+    tbody.innerHTML='<tr><td colspan="7" class="history-empty">Deployment history is not reported.</td></tr>';
+    return;
+  }
+  if(count) count.textContent=`${list.length} recent`;
+  if(!list.length){
+    tbody.innerHTML='<tr><td colspan="7" class="history-empty">No deployment history reported.</td></tr>';
+    return;
+  }
+  tbody.innerHTML=list.slice(0,50).map(record=>{
+    const rec=record&&typeof record==='object'?record:{};
+    const time=rec.finished_at||rec.updated_at||rec.started_at||rec.created_at||'—';
+    const model=rec.model||'—';
+    const mode=rec.mode!=null?String(rec.mode):'—';
+    const ctx=rec.ctx!=null?String(rec.ctx):'—';
+    const status=String(rec.status||'—').toUpperCase();
+    const stage=rec.stage?String(rec.stage).toUpperCase():'';
+    const requestId=rec.request_id||'—';
+    const verification=verificationText(rec.placement_verification);
+    let message=rec.message||'';
+    if(rec.error){
+      message=String(rec.error)+(rec.hint?` · ${String(rec.hint)}`:'');
+    }
+    return `<tr><td>${esc(time)}</td><td>${esc(model)}</td><td>${esc(mode)} / ctx ${esc(ctx)}</td><td>${esc(status+(stage?' · '+stage:''))}</td><td>${esc(requestId)}</td><td>${esc(verification)}</td><td>${esc(message||'—')}</td></tr>`;
+  }).join('');
+}
+function deploymentHistoryRunning(){
+  const list=Array.isArray(deploymentHistoryCache)?deploymentHistoryCache:[];
+  return list.slice(0,5).some(record=>{
+    const rec=record&&typeof record==='object'?record:{};
+    const status=String(rec.status||rec.stage||'').toLowerCase();
+    return ['queued','pending','running','loading','allocating','transferring','verifying','connecting','validating'].some(token=>status.includes(token));
+  });
+}
+function scheduleDeploymentHistoryPoll(){
+  if(deploymentHistoryTimer) return;
+  deploymentHistoryTimer=setTimeout(()=>{deploymentHistoryTimer=null;fetchDeploymentHistory();},2000);
+}
+async function fetchDeploymentHistory(){
+  if(deploymentHistoryFetching) return;
+  deploymentHistoryFetching=true;
+  try{
+    const res=await fetch('/api/deployments/history?limit=50');
+    if(res.status===404||res.status===405||res.status===501) return;
+    if(!res.ok) return;
+    const data=await res.json().catch(()=>({}));
+    if(data&&data.ok!==false&&Array.isArray(data.deployments)){
+      deploymentHistoryCache=data.deployments;
+      renderDeploymentHistory(lastState||{},data.deployments);
+      if(deploymentHistoryRunning()) scheduleDeploymentHistoryPoll();
+    }
+  }catch(_){
+  }finally{
+    deploymentHistoryFetching=false;
+  }
+}
+function actionErrorText(err){
+  const data=err&&err.data&&typeof err.data==='object'?err.data:{};
+  const cap=data.capacity&&typeof data.capacity==='object'
+    ? data.capacity
+    : ((data.placement_preview&&data.placement_preview.capacity&&typeof data.placement_preview.capacity==='object')?data.placement_preview.capacity:{});
+  const parts=[String(data.error||(err&&err.message)||err||'Request failed')];
+  const deficit=firstNumber(cap.deficit_mib);
+  if(deficit!=null) parts.push('deficit '+mib(deficit));
+  else if(cap.message&&!parts[0].includes(String(cap.message))) parts.push(String(cap.message));
+  if(data.hint&&!parts.join(' ').includes(String(data.hint))) parts.push(String(data.hint));
+  return parts.join(' · ');
+}
+async function runFactoryAction(opts, isRetry){
+  opts=opts&&typeof opts==='object'?opts:{};
+  const label=opts.label||'Request';
+  if(isRetry&&opts.selection) restoreSelection(opts.selection);
+  if(typeof opts.onStart==='function') opts.onStart();
+  try{
+    const data=await post(opts.url,opts.body);
+    if(typeof opts.onSuccess==='function') opts.onSuccess(data);
+    return data;
+  }catch(err){
+    if(err&&err.authRequired){
+      const message=String(err.message||'Administrator sign-in required.');
+      if(!isRetry&&!opts.authRetried){
+        const selection=factorySelection();
+        const body=Object.assign({},opts.body||{});
+        pendingAuthAction={
+          opts:Object.assign({},opts,{body:body,selection:selection}),
+          selection:selection,
+          body:body,
+          model:body.model!=null?body.model:selection.model,
+          mode:body.mode||body.schedule_mode||selection.mode,
+          ctx:body.ctx!=null?body.ctx:selection.ctx,
+          fingerprint:body.expected_preview_fingerprint!=null?body.expected_preview_fingerprint:(previewState.fingerprint||''),
+        };
+        showFactoryError(label+' requires administrator sign-in: '+message,'warn');
+        log(label+' AUTH REQUIRED — '+message,'warn');
+        openAuthDialog(message);
+      }else{
+        opts.authRetried=true;
+        showFactoryError(label+' still requires administrator sign-in: '+message,'warn');
+        log(label+' AUTH REQUIRED — '+message,'warn');
+        const errBox=$('authError');
+        if(errBox){errBox.hidden=false;errBox.textContent=message;}
+        openAuthDialog();
+      }
+      return null;
+    }
+    if(typeof opts.onError==='function') opts.onError(err);
+    else{
+      const message=actionErrorText(err);
+      showFactoryError(label+' failed: '+message,'warn');
+      log(label+' FAIL — '+message,'warn');
+    }
+    return null;
+  }
+}
+function stateFallbackPreview(){
+  const payload=lastState&&lastState.placement_preview;
+  return payload&&typeof payload==='object'?payload:null;
+}
+function applyPreviewPayload(payload){
+  const data=payload&&typeof payload==='object'?payload:{};
+  previewState.data=data;
+  previewState.supported=true;
+  previewState.loading=false;
+  previewState.stale=false;
+  previewState.fingerprint=String(data.fingerprint||'');
+  let error='';
+  if(data.ok===false) error=String(data.error||'Placement preview reported failure.');
+  else if(data.available===false) error=String(data.error||'No placement available for this model.');
+  else if(data.plan&&data.plan.ok===false) error=String(data.plan.error||'Placement plan failed.');
+  else if(data.error) error=String(data.error);
+  previewState.error=error;
+  renderModelFactory(lastState||{});
+}
+function schedulePreview(delay){
+  const sel=factorySelection();
+  const seq=++previewState.seq;
+  if(previewTimer){clearTimeout(previewTimer);previewTimer=null;}
+  if(previewController){try{previewController.abort();}catch(_){}previewController=null;}
+  previewState.loading=true;
+  previewState.stale=true;
+  previewState.data=null;
+  previewState.fingerprint='';
+  previewState.error='';
+  previewState.requestKey=selectionKey(sel);
+  previewState.requestModel=sel.model;
+  previewState.requestMode=sel.mode;
+  previewState.requestCtx=sel.ctx;
+  previewState.requestAuto=sel.auto;
+  renderModelFactory(lastState||{});
+  if(!sel.model){
+    previewState.loading=false;
+    renderModelFactory(lastState||{});
+    return;
+  }
+  previewTimer=setTimeout(()=>{
+    previewTimer=null;
+    fetchPlacementPreview(seq,sel);
+  },delay==null?PREVIEW_DEBOUNCE_MS:delay);
+}
+async function fetchPlacementPreview(seq, sel){
+  if(seq!==previewState.seq) return;
+  if(previewController){try{previewController.abort();}catch(_){}}
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  previewController=controller;
+  const key=selectionKey(sel);
+  const params=new URLSearchParams();
+  params.set('model',sel.model||'');
+  params.set('mode',sel.mode||'fastest');
+  if(sel.ctx!=null&&sel.ctx!=='') params.set('ctx',String(sel.ctx));
+  params.set('auto_distribute',sel.auto?'true':'false');
+  try{
+    const res=await fetch('/api/placement/preview?'+params.toString(),{signal:controller?controller.signal:undefined});
+    const data=await res.json().catch(()=>({}));
+    if(seq!==previewState.seq||selectionKey(factorySelection())!==key) return;
+    if(res.status===404||res.status===405||res.status===501){
+      previewState.supported=false;
+      previewState.loading=false;
+      previewState.stale=false;
+      previewState.data=stateFallbackPreview();
+      previewState.fingerprint=previewState.data?String(previewState.data.fingerprint||''):'';
+      previewState.error='';
+      renderModelFactory(lastState||{});
+      notice('Placement preview API unavailable (HTTP '+res.status+'); using legacy scheduler.','warn');
+      return;
+    }
+    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
+    applyPreviewPayload(data);
+    const warnings=Array.isArray(data.warnings)?data.warnings.map(String):[];
+    if(previewState.error){
+      showFactoryError('Placement preview: '+previewState.error,'warn');
+    }else if(warnings.length){
+      notice('Placement preview warning: '+warnings.join(' · '),'warn');
+    }
+  }catch(err){
+    if(err&&err.name==='AbortError') return;
+    if(seq!==previewState.seq||selectionKey(factorySelection())!==key) return;
+    previewState.loading=false;
+    previewState.stale=true;
+    previewState.data=null;
+    previewState.fingerprint='';
+    previewState.error=String(err&&err.message||err);
+    renderModelFactory(lastState||{});
+    showFactoryError('Placement preview failed: '+previewState.error,'warn');
+  }finally{
+    if(previewController===controller) previewController=null;
+  }
+}
 function renderDeploy(data){
   if(!$('download')){
     const deploy=$('deploy');
@@ -1128,8 +1841,26 @@ function renderDeploy(data){
       const button=document.createElement('button');
       button.id='download'; button.className='btn'; button.textContent='DOWNLOAD MODEL';
       button.type='button'; button.onclick=async()=>{
-        try{await post('/api/models/download',{model:$('model').value});log('MODEL DOWNLOAD REQUESTED','ok');}
-        catch(err){log('MODEL DOWNLOAD FAIL â€” '+err.message,'warn');}
+        if(jobBusy) return;
+        const selection=factorySelection();
+        const body={model:selection.model};
+        await runFactoryAction({
+          label:'Model download',
+          url:'/api/models/download',
+          body:body,
+          selection:selection,
+          onStart:()=>{clearFactoryError();notice('Downloading model '+selection.model+'...','');log('MODEL DOWNLOAD REQUESTED — '+selection.model);},
+          onSuccess:(data)=>{
+            const msg=String(data&&(data.message||data.layer_note)||'Model download requested.');
+            notice(msg,'good',{force:true});
+            log('MODEL DOWNLOAD REQUESTED — '+msg,'ok');
+          },
+          onError:(err)=>{
+            const msg=actionErrorText(err);
+            showFactoryError('Model download failed: '+msg,'warn');
+            log('MODEL DOWNLOAD FAIL — '+msg,'warn');
+          },
+        },false);
       };
       deploy.parentElement.insertBefore(button,deploy.nextSibling);
     }
@@ -1145,8 +1876,6 @@ function renderDeploy(data){
   if([...sel.options].some(o=>o.value===current)) sel.value=current;
   else if(llama.model_info&&llama.model_info.id&&[...sel.options].some(o=>o.value===llama.model_info.id)) sel.value=llama.model_info.id;
   const pick=gguf.find(m=>m.id===sel.value);
-  $('readyRam').textContent=gb(data.memory_online_workers_bytes!=null?data.memory_online_workers_bytes:data.memory_total_free_bytes);
-  $('modelSize').textContent=pick&&pick.size_bytes!=null?gb(pick.size_bytes):'—';
   const bits=[];
   if(llama.running){
     bits.push(`PORT ${llama.port||'?'} / RUNNING`);
@@ -1156,19 +1885,24 @@ function renderDeploy(data){
   }
   if(llama.message) bits.push(llama.message);
   $('serveLabel').textContent=bits.join(' · ');
-  if($('strategy')&&data.schedule_mode&&[...$('strategy').options].some(o=>o.value===data.schedule_mode)){
-    if(document.activeElement!==$('strategy')) $('strategy').value=data.schedule_mode;
-  }
-  if(typeof data.auto_distribute==='boolean'&&document.activeElement!==$('auto')){
-    $('auto').checked=data.auto_distribute;
+  if(!controlsInitialized){
+    if($('strategy')&&data.schedule_mode&&[...$('strategy').options].some(o=>o.value===data.schedule_mode)){
+      $('strategy').value=data.schedule_mode;
+    }
+    if(typeof data.auto_distribute==='boolean'&&$('auto')){
+      $('auto').checked=data.auto_distribute;
+    }
+    controlsInitialized=true;
   }
   const busy=!!(data.job&&data.job.running)||jobBusy;
-  $('deploy').disabled=busy||!sel.value||(pick&&pick.ready===false);
+  const deployReady=previewDeployReady();
+  $('deploy').disabled=busy||!deployReady||!sel.value||(pick&&pick.ready===false);
   $('unload').disabled=busy||!llama.running;
-  $('optimize').disabled=busy;
+  $('optimize').disabled=busy||previewState.loading===true;
   $('model').disabled=busy;
   $('strategy').disabled=busy;
   $('auto').disabled=busy;
+  if($('ctx')) $('ctx').disabled=busy;
   const download=llama.download||{};
   const downloadButton=$('download');
   if(downloadButton){
@@ -1183,6 +1917,11 @@ function renderDeploy(data){
     notice(data.scan_message,'good');
   } else if(llama.error&&!llama.running){
     notice(llama.error,'warn');
+  }
+  renderModelFactory(data);
+  if(!previewInitialized&&factorySelection().model){
+    previewInitialized=true;
+    schedulePreview();
   }
   loadedName=llama.running&&llama.model?String(llama.model):'';
   renderChat();
@@ -1239,8 +1978,13 @@ function renderTelemetry(data){
 async function refresh(){
   try{
     const res=await fetch('/api/state');
-    const data=await res.json();
+    const data=await res.json().catch(()=>({}));
+    if(res.status===401||res.status===403){
+      setAuthState({viewer:false,admin:false,authenticated:false});
+      throw new Error(data.error||'dashboard authorization required');
+    }
     lastState=data;
+    renderAuth(data);
     renderBackendRelease(data);
     const transport=String(data.backend_info&&data.backend_info.transport_mode||'auto').toUpperCase();
     $('heroStatus').textContent=`${data.online||0} OF ${data.total_machines||0} ${transport} DEVICES ONLINE`;
@@ -1256,9 +2000,14 @@ async function refresh(){
     renderWorkerMonitor(data);
     renderAllocationCompare(data);
     renderBenchmarkHistory(data);
+    renderDeploymentHistory(data);
     renderScheduleProfiles(data);
     renderRecoveryStatus(data);
     renderTelemetry(data);
+    if(!Array.isArray(data.deployment_history)||(data.job&&data.job.running===true)){
+      fetchDeploymentHistory();
+    }
+    if(data.job&&data.job.running===true) scheduleDeploymentHistoryPoll();
   }catch(err){
     $('footerStatus').textContent='LIVE CLUSTER · REFRESH FAILED';
     const release=$('backendRelease');
@@ -1279,47 +2028,169 @@ async function refresh(){
 
 async function post(url,body){
   jobBusy=true;
+  if(lastState) syncFactoryButtons(lastState);
+  else if($('deploy')) $('deploy').disabled=true;
   try{
     const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
     const data=await res.json().catch(()=>({}));
-    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
-    if(data.error&&data.ok===false) notice(data.error,'warn');
-    else if(data.layer_note) notice(data.layer_note,'good');
-    else if(data.message) notice(data.message,'good');
+    if(!res.ok){
+      const adminRequired=data.admin_required===true||data.auth_required===true;
+      const authRequired=(res.status===401||res.status===403)&&(adminRequired||res.status===401||res.status===403);
+      const err=new Error(data.error||('HTTP '+res.status));
+      err.status=res.status;
+      err.data=data;
+      err.authRequired=authRequired;
+      err.loginUrl=data.login_url||'/login';
+      throw err;
+    }
+    if(data.ok===false&&data.error){
+      const err=new Error(data.error);
+      err.status=res.status;
+      err.data=data;
+      err.authRequired=false;
+      throw err;
+    }
     return data;
   } finally {
-    jobBusy=false;
-    await refresh();
+    try{ await refresh(); } finally {
+      jobBusy=false;
+      if(lastState) syncFactoryButtons(lastState);
+      else if($('deploy')) $('deploy').disabled=true;
+    }
   }
 }
 
 $('optimize').onclick=async()=>{
-  log('SCHEDULER — optimize '+($('strategy').value)+' / '+($('model').value||'model'));
-  try{
-    const body=await post('/api/layers/optimize',{
-      model:$('model').value||'',
-      mode:$('strategy').value||'fastest',
-      auto_distribute:$('auto').checked,
-    });
-    log('SCHEDULER OK — '+(body.layer_note||'plan refreshed'),'ok');
-  }catch(err){log('SCHEDULER FAIL — '+err.message,'warn');}
+  if(jobBusy) return;
+  const selection=factorySelection();
+  const body={
+    model:selection.model||'',
+    mode:selection.mode||'fastest',
+    ctx:selection.ctx,
+    auto_distribute:selection.auto,
+  };
+  await runFactoryAction({
+    label:'Optimize',
+    url:'/api/layers/optimize',
+    body:body,
+    selection:selection,
+    onStart:()=>{
+      clearFactoryError();
+      notice('Optimizing placement for '+(selection.model||'model')+'...','');
+      log('SCHEDULER — optimize '+selection.mode+' / ctx '+(selection.ctx==null?'—':selection.ctx)+' / '+(selection.model||'model'));
+    },
+    onSuccess:(data)=>{
+      if(data&&typeof data==='object'&&looksLikePreview(data)){
+        applyPreviewPayload(data);
+      }else{
+        schedulePreview(0);
+      }
+      const message=String((data&&(data.layer_note||data.message))||'Placement plan refreshed.');
+      notice(message,'good',{force:true});
+      log('SCHEDULER OK — '+(data&&data.layer_note||'plan refreshed'),'ok');
+    },
+    onError:(err)=>{
+      const message=actionErrorText(err);
+      showFactoryError('Optimize failed: '+message,'warn');
+      log('SCHEDULER FAIL — '+message,'warn');
+    },
+  },false);
 };
 $('deploy').onclick=async()=>{
-  log('DEPLOY — '+($('model').value||'model'));
-  try{
-    await post('/api/llama/load',{
-      model:$('model').value,
-      mode:$('strategy').value||'fastest',
-      schedule_mode:$('strategy').value||'fastest',
-      auto_distribute:$('auto').checked,
-    });
-    log('DEPLOY REQUESTED','ok');
-  }catch(err){log('DEPLOY FAIL — '+err.message,'warn');}
+  if(jobBusy) return;
+  const selection=factorySelection();
+  if(!selection.model){
+    showFactoryError('Select a model before deploying.','warn');
+    return;
+  }
+  if(previewState.loading===true||previewState.stale===true||!previewDeployReady()){
+    showFactoryError('Deployment blocked: placement preview is still calculating or stale. Wait for a fresh preview before deploying.','warn');
+    return;
+  }
+  const mode=selection.mode||'fastest';
+  const body={
+    model:selection.model,
+    ctx:selection.ctx,
+    mode:mode,
+    schedule_mode:mode,
+    auto_distribute:selection.auto,
+    expected_preview_fingerprint:previewState.fingerprint||'',
+  };
+  await runFactoryAction({
+    label:'Deploy',
+    url:'/api/llama/load',
+    body:body,
+    selection:selection,
+    onStart:()=>{
+      clearFactoryError();
+      notice(`Deploying ${selection.model}...`,'good',{force:true});
+      log('DEPLOY — '+selection.model+' · '+mode+' · ctx '+(selection.ctx==null?'—':selection.ctx));
+    },
+    onSuccess:(data)=>{
+      const requestId=data&&(data.request_id||data.job_id)||'';
+      const message=`Deploying ${selection.model}...${requestId?' · request_id '+requestId:''}`;
+      notice(message,'good',{force:true});
+      log('DEPLOY REQUESTED — '+((data&&data.message)||'accepted')+(requestId?' · '+requestId:''),'ok');
+      fetchDeploymentHistory();
+      scheduleDeploymentHistoryPoll();
+    },
+    onError:(err)=>{
+      const payload=err&&err.data&&typeof err.data==='object'?err.data:{};
+      if(err&&err.status===409&&payload.preview_stale===true){
+        if(payload.placement_preview&&typeof payload.placement_preview==='object'){
+          applyPreviewPayload(payload.placement_preview);
+        }else{
+          previewState.loading=false;
+          previewState.stale=true;
+          previewState.data=null;
+          previewState.fingerprint='';
+          previewState.error='Placement preview is stale. Refreshing preview.';
+          renderModelFactory(lastState||{});
+          schedulePreview();
+        }
+        const message='Deployment rejected: placement preview is stale. '+String(payload.error||'Review the refreshed placement preview and deploy again.');
+        showFactoryError(message,'warn');
+        log('DEPLOY FAIL — '+message,'warn');
+        return;
+      }
+      if(err&&err.status===422&&(payload.capacity||payload.placement_preview)){
+        if(payload.placement_preview&&typeof payload.placement_preview==='object') applyPreviewPayload(payload.placement_preview);
+        const cap=payload.capacity||(payload.placement_preview&&payload.placement_preview.capacity)||{};
+        const parts=[`Deployment rejected: ${String(payload.error||cap.message||'insufficient capacity')}`];
+        if(cap.message&&!parts[0].includes(String(cap.message))) parts.push(String(cap.message));
+        const deficit=firstNumber(cap.deficit_mib);
+        if(deficit!=null) parts.push('Deficit '+mib(deficit)+'.');
+        const message=parts.join(' · ');
+        showFactoryError(message,'warn');
+        log('DEPLOY FAIL — '+message,'warn');
+        return;
+      }
+      const message=actionErrorText(err);
+      showFactoryError('Deploy failed: '+message,'warn');
+      log('DEPLOY FAIL — '+message,'warn');
+    },
+  },false);
 };
 $('unload').onclick=async()=>{
-  log('UNLOAD — clearing cluster model');
-  try{await post('/api/llama/unload');log('UNLOAD REQUESTED','ok');}
-  catch(err){log('UNLOAD FAIL — '+err.message,'warn');}
+  if(jobBusy) return;
+  const selection=factorySelection();
+  await runFactoryAction({
+    label:'Unload',
+    url:'/api/llama/unload',
+    body:{},
+    selection:selection,
+    onStart:()=>{clearFactoryError();notice('Unloading cluster model...','');log('UNLOAD — clearing cluster model');},
+    onSuccess:(data)=>{
+      notice(String(data&&data.message||'Unload requested.'),'good',{force:true});
+      log('UNLOAD REQUESTED','ok');
+      fetchDeploymentHistory();
+    },
+    onError:(err)=>{
+      const message=actionErrorText(err);
+      showFactoryError('Unload failed: '+message,'warn');
+      log('UNLOAD FAIL — '+message,'warn');
+    },
+  },false);
 };
 $('check').onclick=async()=>{
   log('CHECK DEVICES — refreshing RPC list');
@@ -1330,22 +2201,123 @@ $('check').onclick=async()=>{
   notice(`Live snapshot: ${up} workers ready of ${total} machines.`,'good');
 };
 $('scan').onclick=async()=>{
-  log('SCAN TAILNET — probing peers');
-  try{
-    const data=await post('/api/tailnet/scan',{});
-    log('SCAN OK — '+(data.scan_message||data.message||'done'),'ok');
-  }catch(err){log('SCAN FAIL — '+err.message,'warn');}
+  if(jobBusy) return;
+  const selection=factorySelection();
+  await runFactoryAction({
+    label:'Tailnet scan',
+    url:'/api/tailnet/scan',
+    body:{},
+    selection:selection,
+    onStart:()=>{clearFactoryError();log('SCAN TAILNET — probing peers');},
+    onSuccess:(data)=>{
+      const message=String(data&&(data.scan_message||data.message)||'Tailnet scan complete.');
+      notice(message,'good',{force:true});
+      log('SCAN OK — '+message,'ok');
+    },
+    onError:(err)=>{
+      const message=actionErrorText(err);
+      showFactoryError('Scan failed: '+message,'warn');
+      log('SCAN FAIL — '+message,'warn');
+    },
+  },false);
 };
 $('clear').onclick=()=>{$('log').replaceChildren();log('DISPATCH LOG CLEARED.');};
-$('model').onchange=()=>{notice('Model selected. Optimize distribution.');if(lastState){renderMachines(lastState);renderDeploy(lastState);renderLive(lastState);}};
-$('strategy').onchange=()=>{notice('Scheduler policy changed. Optimize again.');};
+$('model').onchange=()=>{notice('Model selected. Calculating placement preview.');if(lastState){renderMachines(lastState);renderDeploy(lastState);renderLive(lastState);}schedulePreview();};
+$('strategy').onchange=()=>{notice('Scheduler policy changed. Calculating placement preview.');schedulePreview();};
+if($('ctx')) $('ctx').onchange=()=>{notice('Context length changed. Calculating placement preview.');schedulePreview();};
+if($('auto')) $('auto').onchange=()=>{notice('Auto-distribute changed. Calculating placement preview.');schedulePreview();};
 $('pixelToggle').onclick=()=>{const off=document.body.classList.toggle('crisp');$('pixelToggle').textContent='PIXEL: '+(off?'SOFT':'ON');$('pixelToggle').setAttribute('aria-pressed',String(!off));};
+$('dismissDeploymentError').onclick=()=>{clearFactoryError();const n=$('notice');if(n){n.textContent='Deployment error dismissed.';n.className='notice';}};
+$('authOpen').onclick=()=>{openAuthDialog();};
+$('authCancel').onclick=()=>{pendingAuthAction=null;closeAuthDialog();log('AUTH CANCELLED — sign-in dialog dismissed.','warn');};
+$('authForm').onsubmit=async(ev)=>{
+  ev.preventDefault();
+  const input=$('authToken');
+  const token=input?String(input.value||'').trim():'';
+  const remember=!!($('authRemember')&&$('authRemember').checked);
+  const errorBox=$('authError');
+  const submit=$('authSubmit');
+  if(!token){
+    if(errorBox){errorBox.hidden=false;errorBox.textContent='Enter the dashboard admin token.';}
+    return;
+  }
+  if(submit) submit.disabled=true;
+  if(errorBox){errorBox.hidden=true;errorBox.textContent='';}
+  try{
+    const res=await fetch('/api/auth/session',{
+      method:'POST',
+      credentials:'same-origin',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({token:token,remember:remember}),
+    });
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok||data.ok===false){
+      const message=String(data.error||('Sign in failed (HTTP '+res.status+').'));
+      if(errorBox){errorBox.hidden=false;errorBox.textContent=message;}
+      showFactoryError('Sign in failed: '+message,'warn');
+      log('AUTH FAIL — '+message,'warn');
+      return;
+    }
+    if(input) input.value='';
+    const nextAuth=data&&data.auth&&typeof data.auth==='object'
+      ? Object.assign({},data.auth,{admin:true,authenticated:true})
+      : {viewer:false,admin:true,authenticated:true,token_configured:true,login_url:'/login'};
+    setAuthState(nextAuth);
+    clearFactoryError();
+    const pending=pendingAuthAction;
+    pendingAuthAction=null;
+    closeAuthDialog();
+    log('AUTH OK — administrator session established.','ok');
+    await refresh();
+    if(pending){
+      restoreSelection(pending.selection);
+      await runFactoryAction(pending.opts,true);
+    }else{
+      notice('Signed in as administrator.','good',{force:true});
+    }
+  }catch(err){
+    const message=String(err&&err.message||err);
+    if(errorBox){errorBox.hidden=false;errorBox.textContent=message;}
+    showFactoryError('Sign in failed: '+message,'warn');
+    log('AUTH FAIL — '+message,'warn');
+  }finally{
+    if(submit) submit.disabled=false;
+  }
+};
+document.addEventListener('keydown',ev=>{
+  if(ev&&ev.key==='Escape'){
+    const dialog=$('authDialog');
+    if(dialog&&!dialog.hidden){pendingAuthAction=null;closeAuthDialog();}
+  }
+});
 
 $('cancelLoad').onclick=async()=>{
   log('CANCEL LOAD — POST /api/llama/cancel');
   try{
     const res=await fetch('/api/llama/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     const data=await res.json().catch(()=>({}));
+    if((res.status===401||res.status===403)&&(data.admin_required===true||data.auth_required===true||res.status===401||res.status===403)){
+      const message=String(data.error||'Administrator sign-in required.');
+      const selection=factorySelection();
+      const opts={
+        label:'Cancel load',
+        url:'/api/llama/cancel',
+        body:{},
+        selection:selection,
+        onStart:()=>{clearFactoryError();notice('Cancelling load...','');},
+        onSuccess:(result)=>{
+          const resultData=result&&typeof result==='object'?result:{};
+          log('CANCEL '+(resultData.cancelled===false?'NOT APPLIED':'REQUESTED')+' — '+(resultData.message||'ok'),'ok');
+          notice(resultData.message||'Load cancellation requested.','good',{force:true});
+        },
+        onError:(err)=>{const text=actionErrorText(err);log('CANCEL LOAD FAIL — '+text,'warn');showFactoryError('Cancel request failed: '+text,'warn');},
+      };
+      pendingAuthAction={opts:opts,selection:selection,body:{},model:selection.model,mode:selection.mode,ctx:selection.ctx,fingerprint:previewState.fingerprint||''};
+      showFactoryError('Cancel load requires administrator sign-in: '+message,'warn');
+      log('CANCEL LOAD AUTH REQUIRED — '+message,'warn');
+      openAuthDialog(message);
+      return;
+    }
     if(res.status===404||res.status===405||res.status===501){
       const msg=`Cancel is not supported by this backend (HTTP ${res.status}).`;
       log('CANCEL LOAD — '+msg,'warn');
@@ -1370,6 +2342,37 @@ $('btnBenchmark').onclick=async()=>{
   try{
     const res=await fetch('/api/benchmark/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const data=await res.json().catch(()=>({}));
+    if((res.status===401||res.status===403)&&(data.admin_required===true||data.auth_required===true||res.status===401||res.status===403)){
+      const message=String(data.error||'Administrator sign-in required.');
+      const selection=factorySelection();
+      const opts={
+        label:'Benchmark start',
+        url:'/api/benchmark/start',
+        body:body,
+        selection:selection,
+        onStart:()=>{setView('bench');clearFactoryError();notice('Starting benchmark...','');},
+        onSuccess:(result)=>{
+          const resultData=result&&typeof result==='object'?result:{};
+          benchmarkStatus={running:true,status:'queued',message:resultData.message||resultData.status||'Benchmark requested.',model:resultData.model||body.model,ok:resultData.ok};
+          renderBenchmarkRun();
+          log('BENCHMARK STARTED — '+(benchmarkStatus.message||'requested'),'ok');
+          notice('Benchmark started. Status is polled from /api/benchmark/status.','good');
+          scheduleBenchmarkPoll(0);
+        },
+        onError:(err)=>{
+          const text=actionErrorText(err);
+          benchmarkStatus={running:false,status:'error',error:text};
+          renderBenchmarkRun();
+          log('BENCHMARK START FAIL — '+text,'warn');
+          showFactoryError('Benchmark start failed: '+text,'warn');
+        },
+      };
+      pendingAuthAction={opts:opts,selection:selection,body:body,model:body.model,mode:selection.mode,ctx:selection.ctx,fingerprint:previewState.fingerprint||''};
+      showFactoryError('Benchmark start requires administrator sign-in: '+message,'warn');
+      log('BENCHMARK AUTH REQUIRED — '+message,'warn');
+      openAuthDialog(message);
+      return;
+    }
     if(res.status===404||res.status===405||res.status===501){
       const msg=`Benchmark API unavailable on this backend (HTTP ${res.status}).`;
       benchmarkStatus={unsupported:true,http_status:res.status,message:msg};
@@ -1396,6 +2399,31 @@ $('cancelBenchmark').onclick=async()=>{
   try{
     const res=await fetch('/api/benchmark/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     const data=await res.json().catch(()=>({}));
+    if((res.status===401||res.status===403)&&(data.admin_required===true||data.auth_required===true||res.status===401||res.status===403)){
+      const message=String(data.error||'Administrator sign-in required.');
+      const selection=factorySelection();
+      const opts={
+        label:'Benchmark cancel',
+        url:'/api/benchmark/cancel',
+        body:{},
+        selection:selection,
+        onStart:()=>{clearFactoryError();notice('Cancelling benchmark...','');},
+        onSuccess:(result)=>{
+          const resultData=result&&typeof result==='object'?result:{};
+          benchmarkStatus={running:true,status:'cancelling',message:resultData.message||'Cancellation requested.'};
+          renderBenchmarkRun();
+          log('BENCHMARK CANCEL REQUESTED','ok');
+          notice(resultData.message||'Benchmark cancellation requested.','good',{force:true});
+          scheduleBenchmarkPoll(500);
+        },
+        onError:(err)=>{const text=actionErrorText(err);log('BENCHMARK CANCEL FAIL — '+text,'warn');showFactoryError('Benchmark cancel failed: '+text,'warn');},
+      };
+      pendingAuthAction={opts:opts,selection:selection,body:{},model:selection.model,mode:selection.mode,ctx:selection.ctx,fingerprint:previewState.fingerprint||''};
+      showFactoryError('Benchmark cancel requires administrator sign-in: '+message,'warn');
+      log('BENCHMARK CANCEL AUTH REQUIRED — '+message,'warn');
+      openAuthDialog(message);
+      return;
+    }
     if(res.status===404||res.status===405||res.status===501){
       const msg=`Benchmark cancel unavailable on this backend (HTTP ${res.status}).`;
       benchmarkStatus={unsupported:true,http_status:res.status,message:msg};
@@ -1415,11 +2443,17 @@ $('cancelBenchmark').onclick=async()=>{
   }
 };
 $('btnRebalance').onclick=async()=>{
-  log('REBALANCE — POST /api/layers/rebalance');
-  try{
-    await post('/api/layers/rebalance',{});
-    log('REBALANCE OK','ok');
-  }catch(err){log('REBALANCE FAIL — '+err.message,'warn');}
+  if(jobBusy) return;
+  const selection=factorySelection();
+  await runFactoryAction({
+    label:'Rebalance',
+    url:'/api/layers/rebalance',
+    body:{},
+    selection:selection,
+    onStart:()=>{clearFactoryError();log('REBALANCE — POST /api/layers/rebalance');},
+    onSuccess:(data)=>{notice(String(data&&(data.layer_note||data.message)||'Rebalance requested.'),'good',{force:true});log('REBALANCE OK','ok');},
+    onError:(err)=>{const message=actionErrorText(err);showFactoryError('Rebalance failed: '+message,'warn');log('REBALANCE FAIL — '+message,'warn');},
+  },false);
 };
 $('btnRecovery').onclick=()=>{
   setView('diag');
@@ -1616,7 +2650,6 @@ log('COMPUTE KOMBINAT / pixel interface online.','ok');
 log('Binding live RPC telemetry from /api/state.');
 $('heroStatus').textContent='Tailnet status pending';
 $('workerCount').textContent='Worker counts pending';
-$('allocated').textContent='—';
 renderBenchmarkRun();
 renderLifecycle({});
 refresh();

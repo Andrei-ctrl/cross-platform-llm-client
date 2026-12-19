@@ -18,6 +18,10 @@ class ClusterWorker {
   /// The worker device's lasting ID: finds it again when its IP changes.
   final String? id;
 
+  /// The worker's advertised llama.cpp RPC protocol version from mDNS TXT
+  /// (for example "7.0.0"), or null when the worker is older/unresolved.
+  final String? rpcProtocol;
+
   const ClusterWorker({
     required this.name,
     required this.host,
@@ -26,6 +30,7 @@ class ClusterWorker {
     this.bandwidth,
     this.model,
     this.id,
+    this.rpcProtocol,
   });
 
   String get endpoint => '$host:$port';
@@ -38,11 +43,21 @@ class ClusterWorker {
         bandwidth: (map['bandwidth'] as num?)?.toDouble(),
         model: map['model'] as String?,
         id: map['id'] as String?,
+        rpcProtocol: ((map['rpcProtocol'] as String?)?.trim().isEmpty ?? true)
+            ? null
+            : (map['rpcProtocol'] as String).trim(),
       );
 
   /// The same device at a new address.
   ClusterWorker movedTo(String host, int port) => ClusterWorker(
-      name: name, host: host, port: port, ramMb: ramMb, bandwidth: bandwidth, model: model, id: id);
+      name: name,
+      host: host,
+      port: port,
+      ramMb: ramMb,
+      bandwidth: bandwidth,
+      model: model,
+      id: id,
+      rpcProtocol: rpcProtocol);
 
   Map<String, dynamic> toMap() => {
         'name': name,
@@ -52,6 +67,7 @@ class ClusterWorker {
         'bandwidth': bandwidth,
         'model': model,
         'id': id,
+        'rpcProtocol': rpcProtocol,
       };
 }
 
@@ -88,6 +104,15 @@ class ClusterWorkerStatus {
   /// Logical CPUs measured by the OS (0 if not exposed).
   final int cpuCount;
 
+  /// llama.cpp RPC protocol version compiled into this worker runtime, as
+  /// reported by the platform worker service (empty if not reported).
+  final String rpcProtocol;
+
+  /// Worker protocol metadata version advertised alongside [rpcProtocol].
+  /// Currently the same RPC wire protocol version until a separate control
+  /// protocol exists.
+  final String workerProtocolVersion;
+
   const ClusterWorkerStatus({
     required this.state,
     this.error,
@@ -100,6 +125,8 @@ class ClusterWorkerStatus {
     this.batteryUnrestricted = true,
     this.id,
     this.cpuCount = 0,
+    this.rpcProtocol = '',
+    this.workerProtocolVersion = '',
   });
 
   bool get running => state == 'running';
@@ -114,6 +141,8 @@ class ClusterWorkerStatus {
     bool? batteryUnrestricted,
     String? id,
     int? cpuCount,
+    String? rpcProtocol,
+    String? workerProtocolVersion,
   }) =>
       ClusterWorkerStatus(
         state: state,
@@ -127,6 +156,9 @@ class ClusterWorkerStatus {
         batteryUnrestricted: batteryUnrestricted ?? this.batteryUnrestricted,
         id: id ?? this.id,
         cpuCount: cpuCount ?? this.cpuCount,
+        rpcProtocol: rpcProtocol ?? this.rpcProtocol,
+        workerProtocolVersion:
+            workerProtocolVersion ?? this.workerProtocolVersion,
       );
 }
 
@@ -161,6 +193,9 @@ class LlamaCluster {
       batteryUnrestricted: m['batteryUnrestricted'] as bool? ?? true,
       id: m['id'] as String?,
       cpuCount: (m['cpuCount'] as num?)?.toInt() ?? 0,
+      rpcProtocol: (m['rpcProtocol'] as String?)?.trim() ?? '',
+      workerProtocolVersion:
+          (m['workerProtocolVersion'] as String?)?.trim() ?? '',
     );
   }
 

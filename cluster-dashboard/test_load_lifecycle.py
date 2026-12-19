@@ -466,5 +466,230 @@ class LifecycleInferenceTests(unittest.TestCase):
         self.assertFalse(idle["active"])
 
 
+class InferProgressIntegrationTests(unittest.TestCase):
+    def test_infer_progress_exposes_timing_progress_alias_and_failure(self):
+        progress = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "RUNNING_CANARY",
+                "model": "qwen",
+                "progress": 50,
+                "started_at": 1000.0,
+                "stage_started_at": 1005.0,
+                "updated_at": 1006.0,
+                "stage_elapsed_s": 3.2,
+                "stage_timeout_s": 180.0,
+                "total_timeout_s": 900.0,
+            },
+            now=1010.0,
+        )
+        for key in (
+            "stage_started_at",
+            "updated_at",
+            "progress",
+            "progress_pct",
+            "progress_percent",
+            "stage_elapsed_s",
+            "stage_timeout_s",
+            "total_timeout_s",
+            "failure",
+            "hint",
+            "layers",
+            "loaded_layers",
+            "canary",
+        ):
+            self.assertIn(key, progress)
+        self.assertEqual(progress["stage"], "RUNNING_CANARY")
+        self.assertEqual(progress["stage_started_at"], 1005.0)
+        self.assertEqual(progress["updated_at"], 1006.0)
+        self.assertEqual(progress["progress"], 0.5)
+        self.assertEqual(progress["progress_pct"], 50.0)
+        self.assertEqual(progress["progress_percent"], 50.0)
+        self.assertEqual(progress["stage_elapsed_s"], 3.2)
+        self.assertEqual(progress["stage_timeout_s"], 180.0)
+        self.assertEqual(progress["total_timeout_s"], 900.0)
+        self.assertFalse(progress["timed_out"])
+        self.assertIsNone(progress["timeout"])
+        json.dumps(progress)
+
+        failed = ll.infer_progress(
+            job={
+                "running": False,
+                "action": "llama_load",
+                "ok": False,
+                "stage": "FAILED",
+                "message": "canary failed",
+            },
+            now=1010.0,
+        )
+        self.assertEqual(failed["stage"], "FAILED")
+        self.assertIsInstance(failed["failure"], dict)
+        self.assertEqual(failed["failure"]["message"], "canary failed")
+        self.assertTrue(failed["hint"])
+
+    def test_infer_progress_detects_stage_and_total_timeout_expiry(self):
+        stage_timeout = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "VALIDATING_MODEL",
+                "started_at": 1000.0,
+                "stage_started_at": 1000.0,
+            },
+            now=1121.0,
+        )
+        self.assertTrue(stage_timeout["timed_out"])
+        self.assertEqual(stage_timeout["timeout"]["kind"], "stage")
+        self.assertEqual(stage_timeout["timeout"]["stage"], "VALIDATING_MODEL")
+        self.assertEqual(stage_timeout["timeout"]["timeout_s"], 120.0)
+        self.assertAlmostEqual(stage_timeout["stage_elapsed_s"], 121.0)
+
+        total_timeout = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "CHECKING_RESOURCES",
+                "started_at": 100.0,
+                "stage_started_at": 118.0,
+                "stage_timeout_s": 60.0,
+                "total_timeout_s": 10.0,
+            },
+            now=120.0,
+        )
+        self.assertTrue(total_timeout["timed_out"])
+        self.assertEqual(total_timeout["timeout"]["kind"], "total")
+        self.assertEqual(total_timeout["timeout"]["timeout_s"], 10.0)
+
+        not_expired = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "VALIDATING_MODEL",
+                "started_at": 1000.0,
+                "stage_started_at": 1000.0,
+            },
+            now=1050.0,
+        )
+        self.assertFalse(not_expired["timed_out"])
+        self.assertIsNone(not_expired["timeout"])
+
+    def test_infer_progress_cancel_and_canary_fields(self):
+        cancelled = ll.infer_progress(
+            job={
+                "running": False,
+                "action": "llama_load",
+                "cancelled": True,
+                "cancel_requested": True,
+                "cancel_requested_at": 1002.0,
+                "cancel_reason": "operator aborted",
+                "stage": "CANCELLED",
+                "started_at": 1000.0,
+                "finished_at": 1003.0,
+                "stage_started_at": 1000.0,
+            },
+            now=1010.0,
+        )
+        self.assertEqual(cancelled["stage"], "CANCELLED")
+        self.assertTrue(cancelled["cancel_requested"])
+        self.assertEqual(cancelled["cancel_requested_at"], 1002.0)
+        self.assertEqual(cancelled["cancel_reason"], "operator aborted")
+        self.assertEqual(cancelled["stage_elapsed_s"], 3.0)
+
+        canary_payload = {
+            "ok": True,
+            "model": "qwen",
+            "latency_ms": 12.5,
+            "completion_tokens": 2,
+            "detail": "canary completion received",
+            "error": None,
+            "http_status": 200,
+        }
+        progress = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "RUNNING_CANARY",
+                "model": "qwen",
+                "progress_unit": "ratio",
+                "progress": 0.75,
+                "canary": canary_payload,
+                "started_at": 1000.0,
+                "stage_started_at": 1005.0,
+            },
+            now=1006.0,
+        )
+        self.assertEqual(progress["stage"], "RUNNING_CANARY")
+        self.assertEqual(progress["progress"], 0.75)
+        self.assertEqual(progress["progress_percent"], 75.0)
+        self.assertEqual(progress["canary"], canary_payload)
+        self.assertTrue(progress["canary_ok"])
+        self.assertEqual(progress["canary_completion_tokens"], 2)
+        self.assertEqual(progress["canary_latency_ms"], 12.5)
+        self.assertEqual(progress["canary_http_status"], 200)
+
+        lifecycle_progress = ll.infer_progress(
+            job={"running": True, "action": "llama_load", "stage": "RUNNING_CANARY"},
+            llama={"canary_ok": True, "canary_detail": "flat fields"},
+            now=1006.0,
+        )
+        self.assertTrue(lifecycle_progress["canary_ok"])
+        self.assertEqual(lifecycle_progress["canary"]["detail"], "flat fields")
+
+    def test_infer_progress_projects_loaded_layers(self):
+        from_job = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "TRANSFERRING_WEIGHTS",
+                "loaded_layers": 3,
+                "layers": 6,
+            },
+            now=1010.0,
+        )
+        self.assertEqual(from_job["loaded_layers"], 3)
+        self.assertEqual(from_job["layers"], 6)
+
+        from_layers = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "TRANSFERRING_WEIGHTS",
+                "layers": [2, 4],
+            },
+            now=1010.0,
+        )
+        self.assertEqual(from_layers["layers"], [2, 4])
+        self.assertEqual(from_layers["loaded_layers"], [2, 4])
+
+        from_placement = ll.infer_progress(
+            job={
+                "running": True,
+                "action": "llama_load",
+                "stage": "VERIFYING_PLACEMENT",
+            },
+            llama={
+                "running": True,
+                "actual": {
+                    "devices": [
+                        {"id": "RPC0", "layers": 2},
+                        {"id": "RPC1", "layers": 4},
+                    ]
+                },
+            },
+            now=1010.0,
+        )
+        self.assertEqual(from_placement["layers"], 6)
+        self.assertEqual(from_placement["loaded_layers"], 6)
+
+    def test_load_lifecycle_projection_exposes_progress_percent_alias(self):
+        lifecycle = ll.LoadLifecycle(model="m", started_at=0.0, clock=lambda: 4.0)
+        lifecycle.transition(ll.STAGE_VALIDATING_MODEL, now=1.0)
+        projection = lifecycle.projection()
+        self.assertEqual(projection["progress_percent"], projection["progress_pct"])
+        self.assertIn("stage_started_at", projection)
+        self.assertIn("updated_at", projection)
+
+
 if __name__ == "__main__":
     unittest.main()

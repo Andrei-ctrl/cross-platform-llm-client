@@ -379,11 +379,15 @@ class AdaptiveStateApiTests(unittest.TestCase):
             state.update(server.adaptive_scheduler_state("fastest", {}))
             handler.do_GET()
 
-        handler._send.assert_called_once_with(
-            200,
-            {**state, "backend_info": backend_info},
-            "application/json",
-        )
+        handler._send.assert_called_once()
+        call = handler._send.call_args.args
+        self.assertEqual(call[0], 200)
+        self.assertEqual(call[2], "application/json")
+        payload = call[1]
+        self.assertEqual(payload["backend_info"], backend_info)
+        self.assertEqual(payload["schedule_mode"], "fastest")
+        self.assertIn("auth", payload)
+        self.assertTrue(payload["auth"]["viewer"])
         benchmark_history = state["benchmark_history"]
         self.assertIsInstance(benchmark_history, list)
         self.assertEqual(len(benchmark_history), 1)

@@ -269,6 +269,38 @@ class GGUFInspectTests(unittest.TestCase):
             with self.assertRaises(gguf_inspect.GGUFInspectError):
                 gguf_inspect.inspect_gguf_strict(path)
 
+    def test_prediction_nextn_block_is_counted_separately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "qwen35-nextn.gguf"
+            kvs = (
+                pack_kv_string("general.architecture", "qwen35moe")
+                + pack_kv_u32("qwen35moe.block_count", 3)
+                + pack_kv_u32("qwen35moe.expert_count", 256)
+            )
+            write_gguf(
+                path,
+                kvs=kvs,
+                kv_count=3,
+                tensors=[
+                    ("blk.0.attn_qkv.weight", [8], 0),
+                    ("blk.1.attn_qkv.weight", [8], 0),
+                    ("blk.2.nextn.eh_proj.weight", [8], 0),
+                    ("blk.2.nextn.shared_head_norm.weight", [8], 0),
+                    ("token_embd.weight", [8], 0),
+                    ("output.weight", [8], 0),
+                ],
+            )
+            info = gguf_inspect.inspect_gguf(path)
+            self.assertTrue(info.ok, info.error)
+            self.assertEqual(info.n_layers, 3)
+            self.assertEqual(info.prediction_layers, (2,))
+            self.assertEqual(info.prediction_blocks, 1)
+            self.assertEqual(info.transformer_blocks, 2)
+            payload = info.as_dict()
+            self.assertEqual(payload["prediction_layers"], [2])
+            self.assertEqual(payload["prediction_blocks"], 1)
+            self.assertEqual(payload["transformer_blocks"], 2)
+
     def test_explicit_layer_and_tensor_tables(self):
         table = gguf_inspect.size_table_from_explicit(
             layer_bytes=[100, 200],

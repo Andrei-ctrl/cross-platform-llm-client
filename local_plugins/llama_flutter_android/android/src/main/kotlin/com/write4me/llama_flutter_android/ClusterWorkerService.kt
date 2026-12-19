@@ -45,6 +45,18 @@ class ClusterWorkerService : Service() {
         const val DEFAULT_PORT = 50052
         const val SERVICE_TYPE = "_privatelm._tcp."
         const val PROCESS_SUFFIX = ":cluster"
+
+        /**
+         * llama.cpp/ggml RPC wire protocol compiled into this worker binary
+         * (android/src/main/cpp/llama.cpp/ggml/include/ggml-rpc.h). Currently
+         * 7.0.0 while the Linux coordinator uses llama.cpp b13501 (12.0.0).
+         * Update only after rebuilding/packaging b13501 and requalifying on
+         * hardware; until then this phone is candidate-only.
+         */
+        const val RPC_PROTOCOL = "7.0.0"
+        /** Legacy major-only TXT `v`; update with RPC_PROTOCOL. */
+        const val RPC_PROTOCOL_TAG = "rpc7"
+        const val WORKER_PROTOCOL_VERSION = RPC_PROTOCOL
         private const val CHANNEL_ID = "ClusterWorkerChannel"
         private const val NOTIFICATION_ID = 2
 
@@ -171,6 +183,8 @@ class ClusterWorkerService : Service() {
             .put("bandwidth", bandwidth)
             .put("heldMb", heldMb)
             .put("throttled", isThrottled())
+            .put("rpcProtocol", RPC_PROTOCOL)
+            .put("workerProtocolVersion", WORKER_PROTOCOL_VERSION)
         if (error != null) json.put("error", error)
         if (peer != null) json.put("peer", peer)
         statusFile(this).writeText(json.toString())
@@ -191,7 +205,10 @@ class ClusterWorkerService : Service() {
             if (totalRamMb > 0) setAttribute("total", totalRamMb.toString())
             setAttribute("bw", "%.1f".format(java.util.Locale.US, bandwidth))
             setAttribute("model", Build.MODEL)
-            setAttribute("v", "rpc7")
+            setAttribute("v", RPC_PROTOCOL_TAG)
+            // DNS-SD TXT keys are limited to 9 chars; `proto` carries the
+            // full RPC x.y.z version (e.g. 7.0.0) while `v` stays legacy rpc7.
+            setAttribute("proto", RPC_PROTOCOL)
             setAttribute("id", workerId(this@ClusterWorkerService))
         }
         val listener = object : NsdManager.RegistrationListener {

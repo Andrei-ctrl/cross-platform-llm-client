@@ -14,13 +14,19 @@ import argparse
 import importlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Mapping, TextIO
+
+# Coordinator llama.cpp b13501 ggml RPC wire protocol. Mobile worker binaries
+# currently package RPC 7.0.0, so HELLO handshakes fail until the Android/iOS
+# runtime is rebuilt and requalified; phones remain candidate-only until then.
+EXPECTED_RPC_PROTOCOL = "12.0.0"
 
 # Defaults from D:\models\diagnostics\mobile_rpc_report.md (S23 READY session).
 DEFAULT_PHONE_HOST = "100.87.95.74"
@@ -47,6 +53,7 @@ MAX_LIVE_JOIN_LAYERS = 4
 GATE_ORDER = (
     "individual_discovery",
     "joint_discovery_with_core",
+    "rpc_protocol_compatibility",
     "controlled_join",
     "layer_assignment_confirmed",
     "short",
@@ -60,6 +67,7 @@ GATE_ORDER = (
 GATE_LABELS = {
     "individual_discovery": "Individual discovery",
     "joint_discovery_with_core": "Joint discovery with core",
+    "rpc_protocol_compatibility": "RPC protocol compatibility",
     "controlled_join": "Controlled live join",
     "layer_assignment_confirmed": "Layer assignment confirmed",
     "short": "Short",
@@ -112,6 +120,10 @@ class QualifyConfig:
     expected_model_id: str | None = None
     expected_configuration_id: str | None = None
     temperature_limit_c: float | None = None
+    expected_rpc_protocol: str = EXPECTED_RPC_PROTOCOL
+    worker_protocol: str | None = None
+    worker_registration_path: Path | None = None
+    handshake_log_path: Path | None = None
 
     @property
     def phone_endpoint(self) -> str:
@@ -477,6 +489,215 @@ def assess_capacity_vs_speed(
     return out
 
 
+def normalize_rpc_protocol(value: Any) -> str | None:
+    """Normalize llama.cpp RPC protocol labels ("rpc7", "7", "7.0.0") to x.y.z."""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text.startswith("rpc"):
+        text = text[3:].strip()
+    if text.startswith("v"):
+        text = text[1:].strip()
+    if not text:
+        return None
+    parts = text.split(".")
+    if len(parts) > 3 or any(not part.isdigit() for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    while len(numbers) < 3:
+        numbers.append(0)
+    return ".".join(str(number) for number in numbers)
+
+
+def rpc_protocol_compatible(
+    worker_protocol: Any,
+    expected_protocol: Any = EXPECTED_RPC_PROTOCOL,
+) -> bool:
+    """Mirror ggml-rpc HELLO check: same major and worker minor <= expected."""
+    worker = normalize_rpc_protocol(worker_protocol)
+    expected = normalize_rpc_protocol(expected_protocol)
+    if worker is None or expected is None:
+        return False
+    worker_parts = [int(part) for part in worker.split(".")]
+    expected_parts = [int(part) for part in expected.split(".")]
+    return (
+        worker_parts[0] == expected_parts[0]
+        and worker_parts[1] <= expected_parts[1]
+    )
+
+
+def protocol_mismatch_action(
+    worker_protocol: Any,
+    expected_protocol: Any = EXPECTED_RPC_PROTOCOL,
+) -> str:
+    """Clear operator-facing remediation for a mobile RPC protocol mismatch."""
+    worker = normalize_rpc_protocol(worker_protocol)
+    expected = normalize_rpc_protocol(expected_protocol) or str(expected_protocol or "")
+    if worker is None:
+        return (
+            "RPC protocol compatibility could not be verified "
+            f"(worker version unknown; coordinator expects {expected}). "
+            "Rebuild/package the Android/iOS worker runtime with llama.cpp "
+            f"b13501 (RPC {expected}) and requalify on hardware; keep this "
+            "phone candidate-only (target=false) until then."
+        )
+    return (
+        f"RPC protocol mismatch: mobile worker speaks llama.cpp RPC {worker} "
+        f"but coordinator expects {expected}. Rebuild/package the Android/iOS "
+        f"worker runtime with llama.cpp b13501 (RPC {expected}) and requalify "
+        "on hardware; keep this phone candidate-only (target=false) until then."
+    )
+
+
+def assess_rpc_protocol(
+    worker_protocol: Any,
+    expected_protocol: Any = EXPECTED_RPC_PROTOCOL,
+) -> dict[str, Any]:
+    """Evaluate one worker protocol declaration against the coordinator."""
+    worker = normalize_rpc_protocol(worker_protocol)
+    expected = normalize_rpc_protocol(expected_protocol)
+    expected_text = expected or str(expected_protocol or "")
+    if worker is None or expected is None:
+        return {
+            "worker_protocol": worker,
+            "expected_protocol": expected_text,
+            "compatible": None,
+            "mismatch": False,
+            "detail": "RPC protocol metadata is missing or unparseable",
+        }
+    compatible = rpc_protocol_compatible(worker, expected)
+    result: dict[str, Any] = {
+        "worker_protocol": worker,
+        "expected_protocol": expected_text,
+        "compatible": compatible,
+        "mismatch": not compatible,
+        "detail": (
+            f"worker RPC {worker} matches coordinator {expected}"
+            if compatible
+            else f"worker RPC {worker} does not match coordinator {expected}"
+        ),
+    }
+    if not compatible:
+        result["message"] = protocol_mismatch_action(worker, expected)
+    return result
+
+
+def extract_worker_protocol(payload: Any) -> str | None:
+    """Extract RPC protocol metadata from registration or mDNS JSON shapes."""
+    if not isinstance(payload, Mapping):
+        return None
+    containers: list[Mapping[str, Any]] = [payload]
+    for nested_key in ("capabilities", "qualification"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, Mapping):
+            containers.append(nested)
+    txt = payload.get("txt")
+    if isinstance(txt, Mapping):
+        containers.append(txt)
+    explicit_keys = ("rpc_protocol", "proto", "worker_protocol_version")
+    for container in containers:
+        for key in explicit_keys:
+            value = normalize_rpc_protocol(container.get(key))
+            if value is not None:
+                return value
+    legacy_keys = ("v", "version", "worker_protocol")
+    for container in containers:
+        for key in legacy_keys:
+            value = normalize_rpc_protocol(container.get(key))
+            if value is not None:
+                return value
+    return None
+
+
+def assess_worker_protocol_metadata(
+    payload: Any,
+    expected_protocol: Any = EXPECTED_RPC_PROTOCOL,
+) -> dict[str, Any] | None:
+    """Assess a worker registration/mDNS payload when it carries a protocol."""
+    worker = extract_worker_protocol(payload)
+    if worker is None:
+        return None
+    assessment = assess_rpc_protocol(worker, expected_protocol)
+    assessment["source"] = "worker_registration_or_mdns"
+    return assessment
+
+
+def detect_handshake_protocol_mismatch(
+    text: str,
+    expected_protocol: Any = EXPECTED_RPC_PROTOCOL,
+) -> dict[str, Any] | None:
+    """Detect llama.cpp ggml-rpc HELLO/protocol mismatch errors in CLI logs."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    expected = normalize_rpc_protocol(expected_protocol) or str(expected_protocol or "")
+    reported: str | None = None
+    reason = ""
+    version_match = re.search(
+        r"RPC server version mismatch:\s*(\d+)\.(\d+)(?:\.(\d+))?",
+        text,
+        re.IGNORECASE,
+    )
+    if version_match:
+        reported = normalize_rpc_protocol(
+            ".".join(part or "0" for part in version_match.groups())
+        )
+        reason = f"llama-cli reported `{version_match.group(0).strip()}`"
+    if reported is None and re.search(
+        r"HELLO request size mismatch", text, re.IGNORECASE
+    ):
+        protocol_match = re.search(
+            r"protocol\s+v?(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+            text,
+            re.IGNORECASE,
+        )
+        if protocol_match:
+            reported = normalize_rpc_protocol(
+                ".".join(part or "0" for part in protocol_match.groups())
+            )
+        reason = "llama-cli reported a HELLO request size/protocol mismatch"
+    if reported is None and not reason:
+        if re.search(r"Expected HELLO command", text, re.IGNORECASE):
+            reason = "llama-cli reported `Expected HELLO command, update client`"
+    if reported is None and not reason:
+        generic = re.search(
+            r"(?:rpc[^\n]*protocol|protocol)[^\n]*(?:mismatch|incompatible)"
+            r"|(?:mismatch|incompatible)[^\n]*(?:rpc[^\n]*protocol|protocol)",
+            text,
+            re.IGNORECASE,
+        )
+        if generic:
+            version_match = re.search(r"(\d+)\.(\d+)\.(\d+)", generic.group(0))
+            if version_match:
+                reported = normalize_rpc_protocol(
+                    ".".join(version_match.groups())
+                )
+            reason = f"handshake log reports an RPC protocol mismatch: `{generic.group(0).strip()}`"
+    if reported is None and not reason:
+        return None
+    # A handshake mismatch in the log is failure evidence even when a parsed
+    # version happens to look numerically compatible.
+    return {
+        "worker_protocol": reported,
+        "expected_protocol": expected,
+        "compatible": False,
+        "mismatch": True,
+        "source": "handshake_log",
+        "detail": reason,
+        "message": (
+            protocol_mismatch_action(reported, expected)
+            if reported is not None
+            else (
+                f"RPC protocol handshake failed: {reason}. Rebuild/package the "
+                "Android/iOS worker runtime with llama.cpp b13501 "
+                f"(RPC {expected}) and requalify on hardware; keep this phone "
+                "candidate-only (target=false) until then."
+            )
+        ),
+    }
+
+
 def tcp_reachable(host: str, port: int, timeout_s: float) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout_s):
@@ -496,8 +717,14 @@ def parse_list_devices_output(text: str) -> list[dict[str, Any]]:
         try:
             left, rest = line.split(":", 1)
             device_id = left.strip()
+            # Device rows are `RPC0: host:port ...`; log lines such as
+            # `RPC server version mismatch: 7.0.0` must not parse as devices.
+            if not re.fullmatch(r"RPC\d+", device_id):
+                continue
             rest = rest.strip()
             endpoint = rest.split()[0].rstrip(",")
+            if ":" not in endpoint:
+                continue
             free_mib = None
             total_mib = None
             if "(" in rest and "MiB" in rest:
@@ -534,6 +761,7 @@ def list_devices_cli(
             "error": f"llama-cli not found: {llama_cli}",
             "devices": [],
             "stdout": "",
+            "protocol_mismatch": None,
         }
     try:
         proc = subprocess.run(
@@ -550,6 +778,7 @@ def list_devices_cli(
             "error": f"TIMEOUT after {timeout_s}s",
             "devices": [],
             "stdout": "",
+            "protocol_mismatch": None,
         }
     except OSError as exc:
         return {
@@ -558,16 +787,24 @@ def list_devices_cli(
             "error": str(exc),
             "devices": [],
             "stdout": "",
+            "protocol_mismatch": None,
         }
     text = (proc.stdout or "") + "\n" + (proc.stderr or "")
     devices = parse_list_devices_output(text)
+    mismatch = detect_handshake_protocol_mismatch(text)
+    error: str | None = None
+    if mismatch is not None:
+        error = str(mismatch.get("message") or mismatch.get("detail") or "RPC protocol mismatch")
+    elif not devices:
+        error = "no RPC devices parsed"
     return {
-        "ok": proc.returncode == 0 and bool(devices),
+        "ok": proc.returncode == 0 and bool(devices) and mismatch is None,
         "rpc": rpc,
         "returncode": proc.returncode,
         "devices": devices,
         "stdout": text.strip(),
-        "error": None if devices else "no RPC devices parsed",
+        "protocol_mismatch": mismatch,
+        "error": error,
     }
 
 
@@ -947,6 +1184,8 @@ def run_qualification(
     active_layers = plan[0]
     phone_free: float | None = None
     core_free: float | None = None
+    solo_result: dict[str, Any] | None = None
+    joint_result: dict[str, Any] | None = None
     preflight_blockers = (
         _live_join_preflight_blockers(cfg, join_adapter, plan)
         if cfg.join_load
@@ -968,6 +1207,7 @@ def run_qualification(
         solo = dry_run_list_devices(
             cfg.phone_endpoint
         )
+        solo_result = solo
         gates.append(
             GateResult(
                 id="individual_discovery",
@@ -993,6 +1233,8 @@ def run_qualification(
                 lambda rpc, t: list_devices_cli(cfg.llama_cli, rpc, t)
             )
             solo = lf(cfg.phone_endpoint, cfg.list_timeout_s)
+            solo_result = solo if isinstance(solo, dict) else {"ok": False, "devices": []}
+            solo = solo_result
             solo_devices = solo.get("devices") or []
             solo_endpoints = [
                 str(d.get("endpoint"))
@@ -1052,7 +1294,9 @@ def run_qualification(
         joint = dry_run_list_devices(
             cfg.joint_rpc
         )
+        joint_result = joint
         eps = {d["endpoint"] for d in joint["devices"]}
+        # (dry-run synthetic endpoints carry no protocol evidence)
         required_core = _configured_core_endpoints(cfg.core_rpc)
         ok = cfg.phone_endpoint in eps and all(
             endpoint in eps for endpoint in required_core
@@ -1075,6 +1319,8 @@ def run_qualification(
     else:
         lf = list_fn or (lambda rpc, t: list_devices_cli(cfg.llama_cli, rpc, t))
         joint = lf(cfg.joint_rpc, cfg.list_timeout_s)
+        joint_result = joint if isinstance(joint, dict) else {"ok": False, "devices": []}
+        joint = joint_result
         eps = {
             str(d.get("endpoint"))
             for d in joint.get("devices") or []
@@ -1140,6 +1386,181 @@ def run_qualification(
                     phone_device.get("free_mib")
                 )
             core_free = _valid_core_baseline(joint_devices, required_core)
+
+    # --- RPC protocol compatibility evidence (fail closed on known mismatch) ---
+    protocol_evidence: list[dict[str, Any]] = []
+    expected_rpc_protocol = normalize_rpc_protocol(cfg.expected_rpc_protocol) or str(
+        cfg.expected_rpc_protocol or EXPECTED_RPC_PROTOCOL
+    )
+
+    if cfg.worker_protocol is not None and str(cfg.worker_protocol).strip():
+        item = assess_rpc_protocol(cfg.worker_protocol, expected_rpc_protocol)
+        item["source"] = "operator_worker_protocol"
+        protocol_evidence.append(item)
+
+    if cfg.worker_registration_path is not None:
+        registration_path = Path(cfg.worker_registration_path)
+        try:
+            payload = json.loads(registration_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            protocol_evidence.append(
+                {
+                    "worker_protocol": None,
+                    "expected_protocol": expected_rpc_protocol,
+                    "compatible": None,
+                    "mismatch": False,
+                    "source": "worker_registration",
+                    "detail": f"cannot read worker registration {registration_path}: {exc}",
+                }
+            )
+        else:
+            item = assess_worker_protocol_metadata(payload, expected_rpc_protocol)
+            if item is None:
+                item = {
+                    "worker_protocol": None,
+                    "expected_protocol": expected_rpc_protocol,
+                    "compatible": None,
+                    "mismatch": False,
+                    "source": "worker_registration",
+                    "detail": f"worker registration {registration_path} has no RPC protocol metadata",
+                }
+            else:
+                item["source"] = "worker_registration"
+            protocol_evidence.append(item)
+
+    if cfg.handshake_log_path is not None:
+        handshake_path = Path(cfg.handshake_log_path)
+        try:
+            log_text = handshake_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            protocol_evidence.append(
+                {
+                    "worker_protocol": None,
+                    "expected_protocol": expected_rpc_protocol,
+                    "compatible": None,
+                    "mismatch": False,
+                    "source": "handshake_log",
+                    "detail": f"cannot read handshake log {handshake_path}: {exc}",
+                }
+            )
+        else:
+            item = detect_handshake_protocol_mismatch(log_text, expected_rpc_protocol)
+            if item is not None:
+                protocol_evidence.append(item)
+            else:
+                protocol_evidence.append(
+                    {
+                        "worker_protocol": None,
+                        "expected_protocol": expected_rpc_protocol,
+                        "compatible": None,
+                        "mismatch": False,
+                        "source": "handshake_log",
+                        "detail": f"handshake log {handshake_path} has no RPC protocol mismatch markers",
+                    }
+                )
+
+    for source_label, probe_result in (
+        ("individual_discovery", solo_result),
+        ("joint_discovery_with_core", joint_result),
+    ):
+        if not isinstance(probe_result, dict):
+            continue
+        mismatch = probe_result.get("protocol_mismatch")
+        if isinstance(mismatch, dict) and mismatch.get("mismatch"):
+            item = dict(mismatch)
+            item.setdefault("source", f"{source_label}:handshake_log")
+            protocol_evidence.append(item)
+        else:
+            log_text = "\n".join(
+                str(probe_result.get(key) or "") for key in ("stdout", "stderr")
+            )
+            item = detect_handshake_protocol_mismatch(log_text, expected_rpc_protocol)
+            if item is not None:
+                item["source"] = f"{source_label}:handshake_log"
+                protocol_evidence.append(item)
+        for device in probe_result.get("devices") or []:
+            if not isinstance(device, dict):
+                continue
+            item = assess_worker_protocol_metadata(device, expected_rpc_protocol)
+            if item is not None:
+                item["source"] = f"{source_label}:device_metadata"
+                protocol_evidence.append(item)
+
+    mismatches = [item for item in protocol_evidence if item.get("mismatch")]
+    compatible_items = [
+        item for item in protocol_evidence if item.get("compatible") is True
+    ]
+    if mismatches:
+        first = mismatches[0]
+        protocol_status = "fail"
+        protocol_detail = str(
+            first.get("message")
+            or first.get("detail")
+            or protocol_mismatch_action(first.get("worker_protocol"), expected_rpc_protocol)
+        )
+        protocol_summary: dict[str, Any] = {
+            "worker_protocol": first.get("worker_protocol"),
+            "expected_protocol": expected_rpc_protocol,
+            "compatible": False,
+            "mismatch": True,
+            "source": first.get("source"),
+            "detail": protocol_detail,
+            "message": protocol_detail,
+            "evidence": protocol_evidence,
+        }
+        for gate in gates:
+            if (
+                gate.id in ("individual_discovery", "joint_discovery_with_core")
+                and gate.status == "pass"
+            ):
+                gate.status = "fail"
+                gate.detail = protocol_detail
+                if isinstance(gate.data, dict):
+                    gate.data["protocol_mismatch"] = protocol_summary
+    elif compatible_items:
+        first = compatible_items[0]
+        protocol_status = "pass"
+        protocol_detail = (
+            f"Worker RPC protocol {first.get('worker_protocol')} matches coordinator "
+            f"{expected_rpc_protocol}; hardware qualification is still required."
+        )
+        protocol_summary = {
+            "worker_protocol": first.get("worker_protocol"),
+            "expected_protocol": expected_rpc_protocol,
+            "compatible": True,
+            "mismatch": False,
+            "source": first.get("source"),
+            "detail": protocol_detail,
+            "message": "",
+            "evidence": protocol_evidence,
+        }
+    else:
+        protocol_status = "note"
+        protocol_detail = (
+            "No RPC protocol evidence parsed; endpoint reachability / mocked discovery "
+            f"cannot prove compatibility with coordinator RPC {expected_rpc_protocol}. "
+            "Pass --worker-protocol, --worker-registration, --handshake-log, or use "
+            "live --probe/--live discovery with llama-cli handshake logs."
+        )
+        protocol_summary = {
+            "worker_protocol": None,
+            "expected_protocol": expected_rpc_protocol,
+            "compatible": None,
+            "mismatch": False,
+            "source": None,
+            "detail": protocol_detail,
+            "message": "",
+            "evidence": protocol_evidence,
+        }
+    gates.append(
+        GateResult(
+            id="rpc_protocol_compatibility",
+            label=GATE_LABELS["rpc_protocol_compatibility"],
+            status=protocol_status,
+            detail=protocol_detail,
+            data=protocol_summary,
+        )
+    )
 
     # --- Controlled join: injectable adapter only; normal dry-run/probe is inert. ---
     discovery = {gate.id: gate for gate in gates}
@@ -1311,6 +1732,7 @@ def run_qualification(
         "join_requested": cfg.join_load,
         "layer_plan": plan,
         "active_layers": active_layers,
+        "protocol_compatibility": protocol_summary,
         "gates": [asdict(g) for g in ordered],
         "capacity_vs_speed": assessment.to_dict(),
         "report_path": str(cfg.report_dir / f"qualify_{_device_slug(cfg.device_label)}_{stamp}.md"),
@@ -1329,6 +1751,15 @@ def render_markdown(result: dict[str, Any]) -> str:
     lines.append(f"**Dry-run:** `{result['dry_run']}`  ")
     lines.append(f"**Probe live discovery:** `{result['probe']}`  ")
     lines.append(f"**Joined live model load:** `{result['joined_live_load']}`\n")
+
+    protocol = result.get("protocol_compatibility") or {}
+    lines.append("## RPC protocol compatibility\n")
+    lines.append(f"- **Expected coordinator RPC protocol:** `{protocol.get('expected_protocol')}`")
+    lines.append(f"- **Observed worker RPC protocol:** `{protocol.get('worker_protocol')}`")
+    lines.append(f"- **Compatible:** `{protocol.get('compatible')}`")
+    lines.append(f"- **Mismatch:** `{protocol.get('mismatch')}`")
+    lines.append(f"- **Source:** `{protocol.get('source')}`")
+    lines.append(f"- **Detail:** {protocol.get('detail')}\n")
 
     lines.append("## Layer allocation plan (gradual)\n")
     lines.append(
@@ -1483,12 +1914,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--launch-adapter",
         help="Explicit deployment adapter factory in module:factory form",
     )
+    p.add_argument(
+        "--expected-rpc-protocol",
+        default=None,
+        help=(
+            "Coordinator llama.cpp RPC protocol version (default "
+            f"{EXPECTED_RPC_PROTOCOL}, matching llama.cpp b13501)"
+        ),
+    )
+    p.add_argument(
+        "--worker-protocol",
+        default=None,
+        help=(
+            "Declared mobile worker RPC protocol version (for example rpc7 or "
+            "7.0.0) to preflight against the coordinator"
+        ),
+    )
+    p.add_argument(
+        "--worker-registration",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file containing a worker registration row/response or mDNS "
+            "row with RPC protocol metadata"
+        ),
+    )
+    p.add_argument(
+        "--handshake-log",
+        type=Path,
+        default=None,
+        help="llama-cli handshake/list-devices log to scan for RPC protocol mismatch",
+    )
     p.add_argument("--json", action="store_true", help="Print JSON result to stdout")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if (
+        args.expected_rpc_protocol is not None
+        and normalize_rpc_protocol(args.expected_rpc_protocol) is None
+    ):
+        _console_print(
+            "ERROR: --expected-rpc-protocol must be a version such as 12.0.0 or rpc12.",
+            file=sys.stderr,
+        )
+        return 2
     device_label = args.device_label or "Galaxy S23"
     if device_label != "Galaxy S23" and not args.host and not args.operator_config:
         _console_print(
@@ -1617,6 +2088,12 @@ def main(argv: list[str] | None = None) -> int:
             operator_config.configuration_id if operator_config is not None else None
         ),
         temperature_limit_c=temperature_limit_c,
+        expected_rpc_protocol=(
+            normalize_rpc_protocol(args.expected_rpc_protocol) or EXPECTED_RPC_PROTOCOL
+        ),
+        worker_protocol=args.worker_protocol,
+        worker_registration_path=args.worker_registration,
+        handshake_log_path=args.handshake_log,
     )
     result = run_qualification(cfg, join_adapter=join_adapter)
     path = write_report(result, report_dir=args.report_dir)
@@ -1635,9 +2112,24 @@ def main(argv: list[str] | None = None) -> int:
         f"Capacity vs speed: verdict={cvs['verdict']} "
         f"adds_capacity={cvs['adds_capacity']} adds_speed={cvs['adds_speed']}"
     )
+    protocol = result.get("protocol_compatibility") or {}
+    _console_print(
+        f"RPC protocol: expected={protocol.get('expected_protocol')} "
+        f"worker={protocol.get('worker_protocol')} "
+        f"compatible={protocol.get('compatible')} mismatch={protocol.get('mismatch')}"
+    )
+    if protocol.get("mismatch") is True:
+        _console_print(
+            f"QUALIFICATION FAILED (RPC protocol): {protocol.get('message') or protocol.get('detail')}",
+            file=sys.stderr,
+        )
     if args.json:
         _console_print(json.dumps(result, indent=2, default=str))
-    return 2 if args.join_load and not result["joined_live_load"] else 0
+    if args.join_load and not result["joined_live_load"]:
+        return 2
+    if protocol.get("mismatch") is True:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

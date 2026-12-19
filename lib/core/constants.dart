@@ -84,6 +84,22 @@ class AppConstants {
   /// empty, the dashboard issues one on first registration and the app stores
   /// the issued token here for later heartbeats/metrics/unregister.
   static const String keyClusterDashboardToken = 'cluster_dashboard_token';
+
+  /// llama.cpp RPC wire protocol spoken by the Linux coordinator runtime
+  /// (llama.cpp b13501). This is also checked during `ggml-rpc` HELLO
+  /// negotiation: major must match and the worker minor must not exceed the
+  /// coordinator minor. Keep in sync with the coordinator's llama.cpp build.
+  static const String clusterExpectedRpcProtocol = '12.0.0';
+
+  /// llama.cpp RPC wire protocol currently compiled into the packaged mobile
+  /// worker binary. The Android plugin tree's
+  /// `ggml/include/ggml-rpc.h` is still RPC 7.0.0 (and iOS is built from that
+  /// same tree via `scripts/build_llama_ios.sh`), so phones cannot pass the
+  /// coordinator's RPC 12.0.0 HELLO handshake. Update this constant only
+  /// after rebuilding/repackaging llama.cpp b13501 for Android and iOS and
+  /// requalifying on hardware; until then phones remain candidate-only
+  /// (`target=false`, `target_deployable=false`).
+  static const String clusterPackagedWorkerRpcProtocol = '7.0.0';
   static const String keyImageSteps = 'image_steps';
   static const String keyImageGenForceCpu = 'image_gen_force_cpu';
   static const String keyImageGenBackend = 'image_gen_backend';

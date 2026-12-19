@@ -13,10 +13,11 @@ Public entry points:
 from __future__ import annotations
 
 import math
+import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,7 +31,30 @@ MODEL = env("MODEL_PATH")
 
 PHONE_HOST = env("PHONE_HOST")
 PC_HOST = env("PC_HOST")
+PC_ENDPOINT = env("PC_ENDPOINT")
+SERVER_ENDPOINT = env("SERVER_ENDPOINT")
+SERVER_PROBE_HOST = env("SERVER_PROBE_HOST")
+SERVER_PROBE_PORT = int(env("SERVER_PROBE_PORT", "50053") or "50053")
 SERVER_HOSTS = {host.strip() for host in env("SERVER_HOSTS").split(",") if host.strip()}
+
+
+def _normalized_endpoint_value(endpoint: str) -> str:
+    text = str(endpoint or "").strip()
+    host, sep, port = text.rpartition(":")
+    if not sep or not port.isdigit():
+        return text.lower()
+    host = host.strip("[]").lower()
+    if host == "localhost":
+        host = "127.0.0.1"
+    return f"{host}:{int(port)}"
+
+
+def _endpoint_host_port(endpoint: str) -> tuple[str, int | None]:
+    host, sep, port = str(endpoint or "").strip().rpartition(":")
+    host = (host if sep else str(endpoint or "")).strip("[]").lower()
+    if host == "localhost":
+        host = "127.0.0.1"
+    return host, int(port) if sep and port.isdigit() else None
 
 GPU_KINDS = {"gpu", "server-gpu", "phone", "extra-gpu", "unified"}
 UNIFIED_KINDS = {"phone", "unified"}
@@ -78,6 +102,9 @@ class BackendBudget:
     total_mib: int = 0
     free_mib: int = 0
     usable_mib: float = 0.0  # weight budget after reserves
+    # Weight budget before KV reserve; used to recompute the KV share for a
+    # selected device subset so scheduler and admission agree.
+    base_usable_mib: float | None = None
     shared_group: str = ""  # hosts sharing one physical RAM pool
     layer_ms: float | None = None  # measured; None = unknown (neutral)
     rpc_rtt_ms: float | None = None
@@ -189,6 +216,24 @@ def classify(
     if host in phones:
         return "phone", seen_pc
     is_gpu = _is_gpu_pool_mib(total_mib)
+    endpoint_text = str(endpoint or "").strip()
+    host_norm, port = _endpoint_host_port(endpoint_text)
+    if SERVER_ENDPOINT and _normalized_endpoint_value(endpoint_text) == _normalized_endpoint_value(SERVER_ENDPOINT):
+        return ("server-gpu" if is_gpu else "server-cpu"), seen_pc
+    if (
+        SERVER_PROBE_HOST
+        and host_norm == SERVER_PROBE_HOST.strip("[]").lower()
+        and port == SERVER_PROBE_PORT
+    ):
+        return ("server-gpu" if is_gpu else "server-cpu"), seen_pc
+    if (
+        os.name != "nt"
+        and host_norm in {"127.0.0.1", "localhost", "::1"}
+        and port == SERVER_PROBE_PORT
+    ):
+        return ("server-gpu" if is_gpu else "server-cpu"), seen_pc
+    if PC_ENDPOINT and _normalized_endpoint_value(endpoint_text) == _normalized_endpoint_value(PC_ENDPOINT):
+        return ("gpu" if is_gpu else "pc-cpu"), seen_pc
     if host in SERVER_HOSTS:
         return ("server-gpu" if is_gpu else "server-cpu"), seen_pc
     if host == PC_HOST or host in {"127.0.0.1", "localhost"}:
@@ -226,6 +271,11 @@ def _shared_group(endpoint: str, kind: str, device_id: str = "") -> str:
     return f"device:{endpoint}"
 
 
+def _scaled_base_usable(budget: BackendBudget, scale: float) -> None:
+    if budget.base_usable_mib is not None:
+        budget.base_usable_mib *= scale
+
+
 def _apply_shared_memory_caps(budgets: list[BackendBudget]) -> None:
     """Do not double-count shared mobile RAM across backends on one phone."""
     by_group: dict[str, list[BackendBudget]] = {}
@@ -252,6 +302,7 @@ def _apply_shared_memory_caps(budgets: list[BackendBudget]) -> None:
         scale = pool_usable / current
         for m in members:
             m.usable_mib *= scale
+            _scaled_base_usable(m, scale)
 
 
 def build_budgets(
@@ -315,6 +366,12 @@ def build_budgets(
             budget.usable_mib = 0.0
             excluded.append(budget)
             continue
+        budget.base_usable_mib = usable_mib(
+            budget.free_mib,
+            budget.total_mib,
+            kind=budget.kind,
+            kv_mib=0.0,
+        )
         budget.usable_mib = usable_mib(
             budget.free_mib,
             budget.total_mib,
@@ -425,6 +482,7 @@ def _enumerate_contiguous(
     *,
     require_all: bool,
     min_devices: int,
+    kv_mib_total: float = 0.0,
 ) -> tuple[list[BackendBudget], list[int], float, float, float] | None:
     """Bounded enumeration of contiguous layer partitions.
 
@@ -438,15 +496,33 @@ def _enumerate_contiguous(
     m = len(budgets)
     best: tuple[list[BackendBudget], list[int], float, float, float] | None = None
 
-    def consider(selected: list[BackendBudget]) -> None:
+    def consider(raw_selected: list[BackendBudget]) -> None:
         nonlocal best
-        k = len(selected)
+        k = len(raw_selected)
         if min_devices >= 2 and k < 2:
             return
         if k < min_devices:
             return
         if require_all and k != m:
             return
+        # Admission reserves the KV cache only on the selected placement
+        # devices (kv_total / k), not across every online worker. Recompute
+        # each candidate subset's usable budgets the same way so previews
+        # cannot schedule a subset that admission later rejects.
+        selected: list[BackendBudget] = []
+        for budget in raw_selected:
+            base = (
+                budget.base_usable_mib
+                if budget.base_usable_mib is not None
+                else budget.usable_mib
+            )
+            adjusted = max(0.0, float(base) - (float(kv_mib_total) / k if k else 0.0))
+            if adjusted <= 1e-6:
+                return
+            if abs(adjusted - float(budget.usable_mib)) > 1e-9:
+                selected.append(replace(budget, usable_mib=adjusted))
+            else:
+                selected.append(budget)
         if k == 1:
             need = prefix[n]
             if need > selected[0].usable_mib + 1e-6:
@@ -605,6 +681,7 @@ def schedule_layers(
         mode,
         require_all=require_all,
         min_devices=effective_min if mode != "all_workers" else len(eligible),
+        kv_mib_total=float(kv_mib),
     )
 
     if result is None and mode == "all_workers":
@@ -622,6 +699,7 @@ def schedule_layers(
             mode,
             require_all=False,
             min_devices=min(2, max(1, n_layers)) if len(eligible) >= 2 else 1,
+            kv_mib_total=float(kv_mib),
         )
 
     if result is None:
@@ -629,6 +707,7 @@ def schedule_layers(
         return plan
 
     selected, cuts, obj, comp, rpc = result
+    plan.have_mib = sum(b.usable_mib for b in selected)
     prefix = _prefix_sums(sizes)
     assigned: list[dict[str, Any]] = []
     split_parts: list[int] = []

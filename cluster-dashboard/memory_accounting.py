@@ -11,8 +11,9 @@ or HANDSHAKE_FAILED are excluded.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from layer_split import (
     COMPUTE_BUFFER_MIB,
@@ -28,7 +29,20 @@ from layer_split import (
 HANDSHAKE_FAILED = "HANDSHAKE_FAILED"
 OFFLINE_REASON = "RPC worker offline"
 
-ExclusionKind = Literal["offline", "handshake_failed", "no_usable_memory", "shared_pool_exhausted", ""]
+ExclusionKind = Literal[
+    "offline",
+    "handshake_failed",
+    "no_usable_memory",
+    "shared_pool_exhausted",
+    "mobile_candidate",
+    "",
+]
+
+# RPC pools backed by host system RAM. GPU/VRAM pools and unified mobile pools
+# must never be capped by a host-memory sample.
+CPU_HOST_POOL_KINDS = frozenset({"server-cpu", "pc-cpu", "cpu", "extra-cpu"})
+MOBILE_UNIFIED_KINDS = frozenset({"phone", "unified"})
+MOBILE_CANDIDATE_REASON = "Mobile candidate telemetry; not an RPC deployable worker"
 
 # Mobile ggml-rpc backends often advertise the full Vulkan/Metal/CPU heap as
 # both total and free. PrivateLM's UI uses OS available RAM (Android
@@ -183,11 +197,448 @@ def _exclusion_kind(reason: str) -> ExclusionKind:
         return "handshake_failed"
     if reason == OFFLINE_REASON:
         return "offline"
+    if reason == MOBILE_CANDIDATE_REASON:
+        return "mobile_candidate"
     if "usable memory" in reason.lower():
         return "no_usable_memory"
     if "shared" in reason.lower():
         return "shared_pool_exhausted"
     return ""
+
+
+def _as_number(value: Any) -> int | float | None:
+    """Return a finite non-negative number, or None for invalid input."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        return None
+    if isinstance(value, int):
+        return value
+    return int(number) if number.is_integer() else number
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on", "stale"}
+    return bool(value)
+
+
+def _clean_mib(value: float, *, original: int | float | None = None) -> int | float:
+    if original is not None and isinstance(original, int) and math.isclose(value, original, abs_tol=1e-9):
+        return original
+    if math.isclose(value, round(value), abs_tol=1e-9):
+        return int(round(value))
+    return round(float(value), 6)
+
+
+def normalize_host_memory_sample(
+    value: Mapping[str, Any] | int | float | None,
+    *,
+    default_reserve_mib: float = 0.0,
+) -> dict[str, Any]:
+    """Normalize one host memory sample into a pure, JSON-friendly mapping.
+
+    Accepts either a bare available-MiB number or a mapping with optional
+    available_mib, total_mib, reserve_mib, source, observed_at and stale.
+    Invalid/negative/non-finite numbers are treated as unknown. Missing
+    reserve_mib falls back to ``default_reserve_mib``.
+    """
+    default_reserve = _as_number(default_reserve_mib)
+    if default_reserve is None:
+        default_reserve = 0
+    if isinstance(value, Mapping):
+        present = True
+        def pick(*keys: str) -> Any:
+            for key in keys:
+                if key in value and value.get(key) is not None:
+                    return value.get(key)
+            return None
+        available = _as_number(
+            pick(
+                "available_mib",
+                "memory_available_mib",
+                "available_ram_mib",
+                "ram_available_mib",
+            )
+        )
+        total = _as_number(
+            pick("total_mib", "memory_total_mib", "total_ram_mib", "ram_total_mib")
+        )
+        reserve_raw = pick("reserve_mib", "memory_reserve_mib", "reserve_ram_mib")
+        reserve = _as_number(reserve_raw)
+        if reserve is None:
+            reserve = default_reserve
+        stale = _as_bool(value.get("stale")) if "stale" in value else False
+        source_raw = value.get("source")
+        source = str(source_raw).strip() if source_raw not in (None, "") else None
+        observed_at = value.get("observed_at")
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        available = _as_number(value)
+        present = available is not None
+        total = None
+        reserve = default_reserve
+        stale = False
+        source = None
+        observed_at = None
+    else:
+        available = None
+        present = False
+        total = None
+        reserve = default_reserve
+        stale = False
+        source = None
+        observed_at = None
+    fresh = bool(present and not stale and available is not None)
+    return {
+        "available_mib": available,
+        "total_mib": total,
+        "reserve_mib": reserve,
+        "source": source,
+        "observed_at": observed_at,
+        "stale": bool(stale),
+        "fresh": fresh,
+        "present": bool(present),
+    }
+
+
+def normalize_host_memory_samples(
+    host_memory: Mapping[str, Any] | None,
+    *,
+    default_reserve_mib: float = 0.0,
+) -> dict[str, dict[str, Any]]:
+    """Normalize a host_memory mapping keyed by host, endpoint or device id."""
+    samples: dict[str, dict[str, Any]] = {}
+    if not isinstance(host_memory, Mapping):
+        return samples
+    for raw_key, raw_sample in host_memory.items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        samples[key] = normalize_host_memory_sample(
+            raw_sample,
+            default_reserve_mib=default_reserve_mib,
+        )
+    return samples
+
+
+def resolve_device_host(
+    dev: Mapping[str, Any],
+    endpoint_hosts: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the physical host for a device row.
+
+    ``endpoint_hosts`` may map a full endpoint, device id or raw host to a
+    physical host id.
+    """
+    endpoint = str(dev.get("endpoint") or "")
+    raw_host = _host_of(endpoint)
+    dev_id = str(dev.get("id") or dev.get("device_id") or "")
+    if isinstance(endpoint_hosts, Mapping):
+        for key in (endpoint, dev_id, raw_host):
+            if key and key in endpoint_hosts and str(endpoint_hosts.get(key) or "").strip():
+                return str(endpoint_hosts[key]).strip()
+    for key in ("physical_host", "host"):
+        value = str(dev.get(key) or "").strip()
+        if value:
+            return value
+    return raw_host
+
+
+def is_mobile_device(
+    dev: Mapping[str, Any],
+    *,
+    phone_hosts: set[str] | None = None,
+    endpoint_hosts: Mapping[str, str] | None = None,
+) -> bool:
+    """True for phone/unified-memory candidate rows (never RPC deployable)."""
+    if _as_bool(dev.get("mobile")) or _as_bool(dev.get("is_phone")) or _as_bool(dev.get("phone")):
+        return True
+    kind = str(dev.get("kind") or "").strip().lower()
+    if kind in MOBILE_UNIFIED_KINDS:
+        return True
+    endpoint = str(dev.get("endpoint") or "")
+    raw_host = _host_of(endpoint)
+    resolved_host = resolve_device_host(dev, endpoint_hosts)
+    phones = {str(host) for host in (phone_hosts or set()) if host}
+    if raw_host in phones or (resolved_host and resolved_host in phones):
+        return True
+    os_name = str(dev.get("os") or dev.get("platform") or "")
+    if os_name and (_is_ios(os_name) or _is_android(os_name)):
+        return True
+    return False
+
+
+def partition_mobile_devices(
+    devices: list[dict],
+    *,
+    phone_hosts: set[str] | None = None,
+    endpoint_hosts: Mapping[str, str] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Split rows into (RPC capacity rows, mobile candidate telemetry rows)."""
+    rpc_rows: list[dict] = []
+    mobile_rows: list[dict] = []
+    for dev in devices:
+        row = dict(dev)
+        if is_mobile_device(row, phone_hosts=phone_hosts, endpoint_hosts=endpoint_hosts):
+            mobile_rows.append(row)
+        else:
+            rpc_rows.append(row)
+    return rpc_rows, mobile_rows
+
+
+def _infer_device_kind(
+    dev: Mapping[str, Any],
+    *,
+    mobile: bool,
+    phone_hosts: set[str] | None = None,
+) -> str:
+    kind = str(dev.get("kind") or "").strip().lower()
+    if kind:
+        return kind
+    if mobile:
+        return "phone"
+    total = _as_number(dev.get("total_mib")) or 0
+    endpoint = str(dev.get("endpoint") or "")
+    try:
+        inferred, _ = classify(endpoint, int(total), 0, phone_hosts)
+        return inferred
+    except Exception:  # noqa: BLE001 - classification fallback only
+        return "cpu"
+
+
+def _host_memory_candidates(
+    dev: Mapping[str, Any],
+    host: str,
+    endpoint_hosts: Mapping[str, str] | None,
+) -> list[str]:
+    endpoint = str(dev.get("endpoint") or "")
+    raw_host = _host_of(endpoint)
+    candidates: list[str] = []
+    for value in (
+        endpoint,
+        dev.get("id"),
+        dev.get("device_id"),
+        host,
+        raw_host,
+        dev.get("physical_host"),
+        dev.get("host"),
+    ):
+        text = str(value or "").strip()
+        if text and text not in candidates:
+            candidates.append(text)
+    if isinstance(endpoint_hosts, Mapping):
+        mapped = endpoint_hosts.get(endpoint)
+        if mapped:
+            text = str(mapped).strip()
+            if text and text not in candidates:
+                candidates.append(text)
+    return candidates
+
+
+def _distribute_cap(pool_frees: list[float], cap_limit: float) -> list[float]:
+    total = sum(pool_frees)
+    if total <= 0 or cap_limit <= 0:
+        return [0.0 for _ in pool_frees]
+    if cap_limit >= total:
+        return list(pool_frees)
+    allocations = [
+        min(free, free * cap_limit / total) if free > 0 else 0.0
+        for free in pool_frees
+    ]
+    over = sum(allocations) - cap_limit
+    if over > 0:
+        largest = max(range(len(allocations)), key=lambda index: allocations[index])
+        allocations[largest] = max(0.0, allocations[largest] - over)
+    return allocations
+
+
+def apply_host_memory_caps(
+    devices: list[dict],
+    host_memory: Mapping[str, Mapping[str, Any] | int | float] | None,
+    *,
+    endpoint_hosts: Mapping[str, str] | None = None,
+    default_reserve_mib: float = 0.0,
+    phone_hosts: set[str] | None = None,
+) -> tuple[list[dict], dict[str, Any]]:
+    """Cap host-RAM RPC pools using OS/agent memory samples.
+
+    For each physical host, only CPU/host-RAM pools (server-cpu, pc-cpu, cpu,
+    extra-cpu) are capped so their combined ``free_mib`` does not exceed
+    ``max(0, available_mib - reserve_mib)``. Multiple CPU pools on one host
+    share the cap proportionally to their reported ``free_mib``. GPU/VRAM and
+    mobile unified pools are never capped by system RAM. ``total_mib`` is
+    never rewritten and input rows are never mutated.
+
+    Stale or missing samples leave numeric values unchanged and attach
+    ``memory_cap`` metadata with ``applied=False`` and freshness evidence.
+    Returns ``(rows, metadata)`` where metadata has normalized ``samples``,
+    per-``hosts`` cap evidence and per-``endpoints`` cap metadata.
+    """
+    normalized = normalize_host_memory_samples(
+        host_memory,
+        default_reserve_mib=default_reserve_mib,
+    )
+    exact_lookup = dict(normalized)
+    casefold_lookup: dict[str, dict[str, Any]] = {}
+    for key, sample in normalized.items():
+        casefold_lookup.setdefault(key.casefold(), sample)
+
+    default_reserve = _as_number(default_reserve_mib)
+    if default_reserve is None:
+        default_reserve = 0
+    out: list[dict] = [dict(dev) for dev in devices]
+    metadata: dict[str, Any] = {
+        "samples": {key: dict(sample) for key, sample in normalized.items()},
+        "hosts": {},
+        "endpoints": {},
+    }
+    groups: dict[str, list[int]] = {}
+    keys_by_index: dict[int, list[str]] = {}
+
+    for index, row in enumerate(out):
+        endpoint = str(row.get("endpoint") or "")
+        host = resolve_device_host(row, endpoint_hosts)
+        mobile = is_mobile_device(
+            row,
+            phone_hosts=phone_hosts,
+            endpoint_hosts=endpoint_hosts,
+        )
+        kind = _infer_device_kind(row, mobile=mobile, phone_hosts=phone_hosts)
+        if mobile or kind not in CPU_HOST_POOL_KINDS:
+            continue
+        host_key = host or _host_of(endpoint)
+        groups.setdefault(host_key, []).append(index)
+        keys_by_index[index] = _host_memory_candidates(row, host_key, endpoint_hosts)
+
+    def find_sample(indices: list[int]) -> dict[str, Any] | None:
+        candidates: list[str] = []
+        for index in indices:
+            for candidate in keys_by_index.get(index, []):
+                if candidate not in candidates:
+                    candidates.append(candidate)
+        for candidate in candidates:
+            if candidate in exact_lookup:
+                return exact_lookup[candidate]
+        for candidate in candidates:
+            hit = casefold_lookup.get(candidate.casefold())
+            if hit is not None:
+                return hit
+        return None
+
+    for host_key, indices in groups.items():
+        sample = find_sample(indices)
+        sample_present = sample is not None
+        if sample is None:
+            sample_info: dict[str, Any] = {
+                "available_mib": None,
+                "total_mib": None,
+                "reserve_mib": default_reserve,
+                "source": None,
+                "observed_at": None,
+                "stale": False,
+                "fresh": False,
+                "present": False,
+            }
+        else:
+            sample_info = sample
+        available = sample_info.get("available_mib")
+        reserve = sample_info.get("reserve_mib")
+        if reserve is None:
+            reserve = default_reserve
+        stale = bool(sample_info.get("stale"))
+        fresh = bool(sample_info.get("fresh"))
+        reported_values: list[int | float] = []
+        weight_values: list[float] = []
+        for index in indices:
+            raw_free = _as_number(out[index].get("free_mib"))
+            reported = raw_free if raw_free is not None else 0
+            reported_values.append(reported)
+            weight_values.append(max(0.0, float(reported)))
+
+        cap_limit: int | float | None = None
+        if fresh and available is not None:
+            cap_limit = _clean_mib(max(0.0, float(available) - float(reserve)))
+            applied = True
+            reason = "applied"
+            allocations = _distribute_cap(weight_values, float(cap_limit))
+        else:
+            applied = False
+            if not sample_present:
+                reason = "missing_sample"
+            elif stale:
+                reason = "stale"
+            else:
+                reason = "missing_available"
+            allocations = list(weight_values)
+
+        capped_values: list[int | float] = []
+        any_changed = False
+        for position, index in enumerate(indices):
+            row = out[index]
+            reported = reported_values[position]
+            capped = _clean_mib(allocations[position], original=reported)
+            if capped > reported:
+                capped = reported
+            changed = bool(applied and capped < reported - 1e-9)
+            if changed:
+                any_changed = True
+            capped_values.append(capped)
+            cap_meta = {
+                "applied": applied,
+                "fresh": fresh,
+                "changed": changed,
+                "reason": reason,
+                "host": host_key,
+                "reported_free_mib": reported,
+                "capped_free_mib": capped,
+                "host_available_mib": available,
+                "reserve_mib": reserve,
+                "source": sample_info.get("source"),
+                "observed_at": sample_info.get("observed_at"),
+            }
+            row["memory_cap"] = dict(cap_meta)
+            if changed:
+                if "free_mib_raw" not in row:
+                    row["free_mib_raw"] = reported
+                row["free_mib"] = capped
+                row["memory_source"] = "os_memory_cap"
+            uid = device_uid(row)
+            metadata["endpoints"][uid] = {
+                "endpoint": str(row.get("endpoint") or ""),
+                **dict(cap_meta),
+            }
+
+        host_entry = {
+            "host": host_key,
+            "endpoints": [
+                device_uid(out[index]) for index in indices
+            ],
+            "reported_free_mib": sum(reported_values),
+            "capped_free_mib": sum(capped_values),
+            "host_available_mib": available,
+            "reserve_mib": reserve,
+            "cap_limit_mib": cap_limit,
+            "source": sample_info.get("source"),
+            "observed_at": sample_info.get("observed_at"),
+            "present": sample_present,
+            "stale": stale,
+            "fresh": fresh,
+            "applied": applied,
+            "changed": any_changed,
+            "reason": reason,
+        }
+        metadata["hosts"][host_key] = host_entry
+
+    return out, metadata
 
 
 @dataclass
@@ -229,9 +680,14 @@ class EndpointMemoryAccount:
     shared_group: str = ""
     excluded_reason: str = ""
     exclusion: ExclusionKind = ""
+    memory_source: str = ""
+    memory_observed_at: Any = None
+    memory_fresh: bool | None = None
+    memory_cap: dict[str, Any] | None = None
+    mobile_candidate: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "endpoint": self.endpoint,
             "kind": self.kind,
             "deployable": self.deployable,
@@ -244,6 +700,17 @@ class EndpointMemoryAccount:
             "exclusion": self.exclusion,
             **self.reserves.as_dict(),
         }
+        if self.memory_source:
+            row["memory_source"] = self.memory_source
+        if self.memory_observed_at is not None:
+            row["memory_observed_at"] = self.memory_observed_at
+        if self.memory_fresh is not None:
+            row["memory_fresh"] = self.memory_fresh
+        if self.memory_cap is not None:
+            row["memory_cap"] = dict(self.memory_cap)
+        if self.mobile_candidate:
+            row["mobile_candidate"] = True
+        return row
 
 
 def reserve_breakdown(kind: str, *, kv_mib: float = 0.0) -> ReserveBreakdown:
@@ -270,19 +737,62 @@ def _prepare_devices(
     return rows
 
 
-def account_endpoints(
+def _memory_metadata_for_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    cap_raw = row.get("memory_cap")
+    cap = dict(cap_raw) if isinstance(cap_raw, Mapping) else None
+    source_raw = row.get("memory_source")
+    source = str(source_raw).strip() if source_raw not in (None, "") else ""
+    observed_at = row.get("memory_observed_at")
+    fresh_raw = row.get("memory_fresh")
+    fresh = fresh_raw if isinstance(fresh_raw, bool) else None
+    if cap is not None:
+        if observed_at is None:
+            observed_at = cap.get("observed_at")
+        if fresh is None and isinstance(cap.get("fresh"), bool):
+            fresh = bool(cap.get("fresh"))
+        if not source:
+            if cap.get("applied"):
+                source = "os_memory_cap"
+            elif cap.get("source"):
+                source = str(cap.get("source"))
+    return {
+        "memory_source": source,
+        "memory_observed_at": observed_at,
+        "memory_fresh": fresh,
+        "memory_cap": cap,
+    }
+
+
+def _account_endpoints_impl(
     raw_devices: list[dict],
     *,
     phone_hosts: set[str] | None = None,
     online_endpoints: set[str] | None = None,
     handshake_failed_endpoints: set[str] | None = None,
     kv_mib_total: float = 0.0,
-) -> list[EndpointMemoryAccount]:
-    """Per-backend memory view aligned with layer_split.build_budgets."""
+    host_memory: Mapping[str, Any] | None = None,
+    endpoint_hosts: Mapping[str, str] | None = None,
+    default_reserve_mib: float = 0.0,
+) -> tuple[list[EndpointMemoryAccount], dict[str, Any]]:
     handshake_failed = {e for e in (handshake_failed_endpoints or set()) if e}
     prepared = _prepare_devices(raw_devices, handshake_failed=handshake_failed)
-    eligible, excluded = build_budgets(
+    host_memory_meta: dict[str, Any] = {}
+    if host_memory is not None:
+        prepared, host_memory_meta = apply_host_memory_caps(
+            prepared,
+            host_memory,
+            endpoint_hosts=endpoint_hosts,
+            default_reserve_mib=default_reserve_mib,
+            phone_hosts=phone_hosts,
+        )
+
+    rpc_rows, _mobile_rows = partition_mobile_devices(
         prepared,
+        phone_hosts=phone_hosts,
+        endpoint_hosts=endpoint_hosts,
+    )
+    eligible, excluded = build_budgets(
+        rpc_rows,
         phone_hosts=phone_hosts,
         kv_mib_total=float(kv_mib_total),
         online_endpoints=online_endpoints,
@@ -291,7 +801,7 @@ def account_endpoints(
 
     # Re-classify handshake failures that build_budgets labeled offline
     for b in excluded:
-        src = next((d for d in prepared if str(d.get("endpoint")) == b.endpoint), None)
+        src = next((d for d in rpc_rows if str(d.get("endpoint")) == b.endpoint), None)
         if src and endpoint_handshake_failed(src, handshake_failed):
             b.excluded_reason = HANDSHAKE_FAILED
 
@@ -302,11 +812,50 @@ def account_endpoints(
     seen_pc = 0
     for dev in prepared:
         endpoint = str(dev.get("endpoint") or "")
-        total = int(dev.get("total_mib") or 0)
-        free = int(dev.get("free_mib") or 0)
+        total = int(_as_number(dev.get("total_mib")) or 0)
+        free = int(_as_number(dev.get("free_mib")) or 0)
+        mobile = is_mobile_device(
+            dev,
+            phone_hosts=phone_hosts,
+            endpoint_hosts=endpoint_hosts,
+        )
+        if mobile:
+            kind = str(dev.get("kind") or "").strip().lower() or "phone"
+            host = resolve_device_host(dev, endpoint_hosts) or _host_of(endpoint)
+            shared_group = f"unified:{host}" if host else "unified:"
+            reserves = reserve_breakdown(kind, kv_mib=0.0)
+            hs = endpoint_handshake_failed(dev, handshake_failed)
+            worker_up = endpoint_worker_online(dev, online_endpoints)
+            if hs:
+                reason = HANDSHAKE_FAILED
+            elif not worker_up:
+                reason = OFFLINE_REASON
+            else:
+                reason = MOBILE_CANDIDATE_REASON
+            meta = _memory_metadata_for_row(dev)
+            accounts.append(
+                EndpointMemoryAccount(
+                    endpoint=endpoint,
+                    kind=kind,
+                    deployable=False,
+                    physical_total_mib=total,
+                    reported_free_mib=free,
+                    allocatable_mib=0.0,
+                    weight_budget_mib=0.0,
+                    reserves=reserves,
+                    shared_group=shared_group,
+                    excluded_reason=reason,
+                    exclusion=_exclusion_kind(reason),
+                    mobile_candidate=True,
+                    **meta,
+                )
+            )
+            continue
+
         kind, seen_pc = classify(endpoint, total, seen_pc, phone_hosts)
         budget = by_endpoint.get(device_uid(dev))
         reserves = reserve_breakdown(kind, kv_mib=kv_each)
+        meta = _memory_metadata_for_row(dev)
         if budget is not None:
             kind = budget.kind
             reserves = reserve_breakdown(kind, kv_mib=kv_each)
@@ -326,6 +875,7 @@ def account_endpoints(
                     shared_group=budget.shared_group,
                     excluded_reason=reason,
                     exclusion=_exclusion_kind(reason),
+                    **meta,
                 )
             )
             continue
@@ -360,8 +910,34 @@ def account_endpoints(
                 shared_group="",
                 excluded_reason=reason,
                 exclusion=_exclusion_kind(reason),
+                **meta,
             )
         )
+    return accounts, host_memory_meta
+
+
+def account_endpoints(
+    raw_devices: list[dict],
+    *,
+    phone_hosts: set[str] | None = None,
+    online_endpoints: set[str] | None = None,
+    handshake_failed_endpoints: set[str] | None = None,
+    kv_mib_total: float = 0.0,
+    host_memory: Mapping[str, Any] | None = None,
+    endpoint_hosts: Mapping[str, str] | None = None,
+    default_reserve_mib: float = 0.0,
+) -> list[EndpointMemoryAccount]:
+    """Per-backend memory view aligned with layer_split.build_budgets."""
+    accounts, _host_memory = _account_endpoints_impl(
+        raw_devices,
+        phone_hosts=phone_hosts,
+        online_endpoints=online_endpoints,
+        handshake_failed_endpoints=handshake_failed_endpoints,
+        kv_mib_total=kv_mib_total,
+        host_memory=host_memory,
+        endpoint_hosts=endpoint_hosts,
+        default_reserve_mib=default_reserve_mib,
+    )
     return accounts
 
 
@@ -390,10 +966,15 @@ class ClusterCapacitySummary:
     endpoints: list[EndpointMemoryAccount] = field(default_factory=list)
     kv_mib_total: float = 0.0
     model_weight_mib: float | None = None
+    host_memory: dict[str, Any] = field(default_factory=dict)
 
     @property
     def deployable_endpoints(self) -> list[EndpointMemoryAccount]:
-        return [e for e in self.endpoints if e.deployable]
+        return [e for e in self.endpoints if e.deployable and not e.mobile_candidate]
+
+    @property
+    def mobile_candidates(self) -> list[EndpointMemoryAccount]:
+        return [e for e in self.endpoints if e.mobile_candidate]
 
     @property
     def physical_total_mib(self) -> float:
@@ -414,6 +995,10 @@ class ClusterCapacitySummary:
     @property
     def weight_capacity_mib(self) -> float:
         return self.allocatable_mib
+
+    @property
+    def mobile_reported_free_mib(self) -> float:
+        return unified_reported_free_mib(self.mobile_candidates)
 
     def need_mib(self) -> float | None:
         if self.model_weight_mib is None:
@@ -437,6 +1022,21 @@ class ClusterCapacitySummary:
                 reserves.rpc_overhead_mib + row.reserves.rpc_overhead_mib,
             )
         excluded = [e.as_dict() for e in self.endpoints if not e.deployable]
+        mobile = self.mobile_candidates
+        memory_sources: dict[str, int] = {}
+        for endpoint in self.endpoints:
+            source = endpoint.memory_source
+            if source:
+                memory_sources[source] = memory_sources.get(source, 0) + 1
+        cap_evidence = [
+            {
+                "endpoint": endpoint.endpoint,
+                "kind": endpoint.kind,
+                **dict(endpoint.memory_cap),
+            }
+            for endpoint in self.endpoints
+            if endpoint.memory_cap is not None
+        ]
         return {
             "physical_total_mib": round(
                 sum(e.physical_total_mib for e in self.endpoints),
@@ -456,6 +1056,12 @@ class ClusterCapacitySummary:
             "kv_reserve_mib": round(reserves.kv_reserve_mib, 2),
             "compute_buffers_mib": round(reserves.compute_buffers_mib, 2),
             "rpc_overhead_mib": round(reserves.rpc_overhead_mib, 2),
+            "memory_sources": memory_sources,
+            "memory_cap_evidence": cap_evidence,
+            "host_memory": dict(self.host_memory),
+            "mobile_candidate_count": len(mobile),
+            "mobile_reported_free_mib": round(self.mobile_reported_free_mib, 2),
+            "mobile_candidates": [e.as_dict() for e in mobile],
             "endpoints": [e.as_dict() for e in self.endpoints],
             "excluded": excluded,
         }
@@ -470,6 +1076,9 @@ def cluster_capacity(
     handshake_failed_endpoints: set[str] | None = None,
     kv_mib_total: float = 0.0,
     model_weight_mib: float | None = None,
+    host_memory: Mapping[str, Any] | None = None,
+    endpoint_hosts: Mapping[str, str] | None = None,
+    default_reserve_mib: float = 0.0,
 ) -> ClusterCapacitySummary:
     """Full cluster capacity snapshot for dashboard / API state."""
     inferred = infer_handshake_failed_endpoints(
@@ -490,15 +1099,19 @@ def cluster_capacity(
                     "rpc_status": HANDSHAKE_FAILED,
                 }
             )
-    endpoints = account_endpoints(
+    endpoints, host_meta = _account_endpoints_impl(
         devices,
         phone_hosts=phone_hosts,
         online_endpoints=online_endpoints,
         handshake_failed_endpoints=handshake,
         kv_mib_total=kv_mib_total,
+        host_memory=host_memory,
+        endpoint_hosts=endpoint_hosts,
+        default_reserve_mib=default_reserve_mib,
     )
     return ClusterCapacitySummary(
         endpoints=endpoints,
         kv_mib_total=float(kv_mib_total),
         model_weight_mib=model_weight_mib,
+        host_memory=host_meta,
     )

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -79,8 +80,17 @@ def _read_git_revision(path: Path) -> str | None:
     return revision or None
 
 
+def _read_release_version(path: Path) -> str | None:
+    try:
+        value = (path / "RELEASE_VERSION").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    return value or None
+
+
 # Release metadata is read once at import so /api/state never spawns git.
 _GIT_REVISION = _read_git_revision(ROOT)
+_RELEASE_VERSION = _read_release_version(ROOT)
 try:
     _SOURCE_BUILD_TIMESTAMP = (
         datetime.fromtimestamp(_LOADED_SOURCE_MTIME_NS / 1_000_000_000, timezone.utc).isoformat()
@@ -126,9 +136,12 @@ from core_profile import (  # noqa: E402
 )
 from distributed import (  # noqa: E402
     LOAD_FAILURE_OBSERVATION_SOURCE,
+    LoadCancelled,
     LoadFailureObservation,
+    build_placement_preview,
     inference_session,
     inference_active_count,
+    inspect_model_metadata,
     list_gguf_models,
     llama_base_url,
     load_model as load_llama_model,
@@ -152,6 +165,7 @@ from envfile import env  # noqa: E402
 from layer_split import SERVER_HOSTS, schedule_layers  # noqa: E402
 import schedule_profiles as adaptive_schedule_profiles  # noqa: E402
 from memory_accounting import (  # noqa: E402
+    apply_host_memory_caps,
     cluster_capacity,
     correct_mobile_device_memory,
     estimate_mobile_available_mib,
@@ -168,10 +182,14 @@ from security import (  # noqa: E402
     is_admin_route,
     is_loopback_host,
     issue_session,
+    resolve_session_ttl,
+    session_cookie_header,
     validate_bind_configuration,
     validate_tls_configuration,
 )
 import benchmark_runner  # noqa: E402
+import deployment_history  # noqa: E402
+from inference_canary import run_inference_canary  # noqa: E402
 import load_lifecycle  # noqa: E402
 OLLAMA = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
 _TAILSCALE_DEFAULT = (
@@ -207,9 +225,9 @@ LAN_PEERS = env("LAN_PEERS")
 TRANSPORT_MODE = env("TRANSPORT_MODE", "lan" if os.name != "nt" else "tailscale") or ("lan" if os.name != "nt" else "tailscale")
 WORKER_REGISTRY_PATH = env("WORKER_REGISTRY_PATH")
 WORKER_REGISTRY = WorkerRegistry(WORKER_REGISTRY_PATH or None)
-# stories15M-q4_0.gguf. Small enough that every live device can hold it,
-# so the shares stay on the power weights until a larger model is selected.
-SPLIT_MODEL_MIB = 18.2
+DEPLOYMENT_HISTORY = deployment_history.DeploymentHistory(
+    env("DEPLOYMENT_HISTORY_PATH") or None
+)
 LAYER_ENDPOINTS = {
     PC_NAME: PC_ENDPOINT,
     SERVER_NAME: SERVER_ENDPOINT,
@@ -281,6 +299,8 @@ MDNS_STALE_AFTER = 45.0
 _mdns_lock = threading.Lock()
 _mdns_cache: dict = {"at": 0.0, "services": [], "last_seen": {}}
 _state_refresh_generation = 0
+_model_metadata_lock = threading.Lock()
+_model_metadata_cache: dict[tuple[str, int, int], dict] = {}
 
 _cache = {
     "rpc_at": 0.0,
@@ -299,6 +319,7 @@ _cache = {
     "phone_hosts": set(),
     "schedule_mode": "fastest",
     "schedule_model": "",
+    "schedule_ctx": 2048,
     "auto_distribute": True,
     "schedule_plan": None,
 }
@@ -311,6 +332,7 @@ _job = {
     "stage": None,
     "started_at": None,
     "finished_at": None,
+    "request_id": None,
     "cancel_requested": False,
     "cancelled": False,
     "hint": None,
@@ -323,6 +345,64 @@ ALLOW_TRUSTED_LAN_ADMIN = env("COMPUTE_KOMBINAT_ALLOW_TRUSTED_LAN_ADMIN", "").st
     "yes",
     "on",
 }
+
+
+def _new_request_id() -> str:
+    return f"dep-{int(time.time() * 1000):x}-{secrets.token_hex(4)}"
+
+
+def _request_id_from_body(data: dict) -> str:
+    raw = data.get("request_id") if isinstance(data, dict) else None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if (
+            cleaned
+            and len(cleaned) <= 80
+            and all(ch.isalnum() or ch in "._:-" for ch in cleaned)
+        ):
+            return cleaned
+    return _new_request_id()
+
+
+def _auth_status(headers: Mapping[str, str] | None, client_ip: str | None) -> dict:
+    header_map = headers or {}
+    authorization = header_map.get("Authorization")
+    cookie = header_map.get("Cookie")
+    viewer = authorize_api_request(
+        HOST,
+        AUTH_TOKEN,
+        authorization,
+        cookie,
+        client_ip,
+        TRUSTED_NETWORKS,
+    )
+    admin = authorize_admin_request(
+        HOST,
+        AUTH_TOKEN,
+        authorization,
+        cookie,
+        client_ip,
+        TRUSTED_NETWORKS,
+        allow_trusted_networks_for_admin=ALLOW_TRUSTED_LAN_ADMIN,
+    )
+    return {
+        "viewer": bool(viewer),
+        "admin": bool(admin),
+        "authenticated": bool(admin),
+        "token_configured": bool(str(AUTH_TOKEN or "").strip()),
+        "login_url": "/login",
+        "role": "administrator" if admin else ("viewer" if viewer else "signed_out"),
+    }
+
+
+def _auth_required_payload(message: str | None = None) -> dict:
+    return {
+        "ok": False,
+        "error": message or "Administrator authorization required: sign in to deploy or modify the cluster.",
+        "admin_required": True,
+        "auth_required": True,
+        "login_url": "/login",
+    }
 
 
 def _benchmark_status_snapshot() -> dict | None:
@@ -486,8 +566,31 @@ def run(args: list[str], timeout: float = 12) -> subprocess.CompletedProcess:
 
 def memory_status() -> tuple[int, int]:
     if os.name != "nt":
-        # Linux and other POSIX hosts expose the same values through
-        # sysconf. Keep this path dependency-free for the server service.
+        # SC_AVPHYS_PAGES reports MemFree (not MemAvailable) on Linux, which
+        # can be only a few hundred MiB while reclaimable page cache makes
+        # MemAvailable ~14 GiB. Prefer /proc/meminfo MemAvailable so host-RAM
+        # pool caps reflect what the OS can actually allocate to a worker.
+        try:
+            fields: dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                key, sep, rest = line.partition(":")
+                if not sep:
+                    continue
+                parts = rest.split()
+                if parts and parts[0].isdigit():
+                    fields[key.strip()] = int(parts[0]) * 1024
+            total = fields.get("MemTotal")
+            available = fields.get("MemAvailable")
+            if available is None and "MemFree" in fields:
+                available = (
+                    fields.get("MemFree", 0)
+                    + fields.get("Buffers", 0)
+                    + fields.get("Cached", 0)
+                )
+            if total and available is not None:
+                return int(total), int(max(0, min(available, total)))
+        except (OSError, UnicodeError, ValueError):
+            pass
         page_size = int(os.sysconf("SC_PAGE_SIZE"))
         total_pages = int(os.sysconf("SC_PHYS_PAGES"))
         available_pages = int(
@@ -563,6 +666,7 @@ def backend_info_payload() -> dict:
         # Additive release metadata (API schema v2 keys above are preserved).
         "git_revision": _GIT_REVISION,
         "git_commit": _GIT_REVISION,
+        "release_version": _RELEASE_VERSION,
         "source_build_timestamp": _SOURCE_BUILD_TIMESTAMP,
         "source_timestamp": _SOURCE_BUILD_TIMESTAMP,
         "build_timestamp": _SOURCE_BUILD_TIMESTAMP,
@@ -2056,6 +2160,395 @@ def _online_worker_endpoints(machines: list[dict], rpc: list[dict]) -> set[str]:
     return endpoints
 
 
+def _enrich_gguf_model(row: dict) -> dict:
+    """Attach cached GGUF metadata to a model catalog row without fabricating it."""
+    item = dict(row)
+    path_text = str(item.get("path") or "").strip()
+    path = Path(path_text) if path_text else None
+    metadata: dict | None = None
+    if path is None or not path.is_file():
+        item["metadata_ok"] = None
+        item["metadata_error"] = None
+        item["metadata_source"] = None
+        item["available"] = False
+        item["file_status"] = "missing"
+        return item
+    try:
+        stat = path.stat()
+        key = (str(path), int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        key = None
+    if key is not None:
+        with _model_metadata_lock:
+            metadata = _model_metadata_cache.get(key)
+    if metadata is None:
+        metadata = inspect_model_metadata(path, item)
+        if key is not None:
+            with _model_metadata_lock:
+                if len(_model_metadata_cache) > 64:
+                    _model_metadata_cache.clear()
+                _model_metadata_cache[key] = dict(metadata)
+    if not isinstance(metadata, dict):
+        metadata = inspect_model_metadata(item.get("id") or "", item)
+    item["metadata_ok"] = bool(metadata.get("ok"))
+    item["metadata_error"] = metadata.get("error")
+    item["metadata_source"] = metadata.get("metadata_source")
+    item["available"] = bool(metadata.get("available"))
+    item["file_status"] = "available" if item["available"] else "error"
+    for key in (
+        "architecture",
+        "n_layers",
+        "transformer_blocks",
+        "prediction_blocks",
+        "prediction_layers",
+        "context_length",
+        "moe",
+        "expert_count",
+        "block_count",
+        "file_size_bytes",
+        "file_size_mib",
+        "tensor_weight_bytes",
+        "tensor_weight_mib",
+    ):
+        if metadata.get(key) is not None:
+            item[key] = metadata.get(key)
+    if metadata.get("quant") and not item.get("quant"):
+        item["quant"] = metadata.get("quant")
+    return item
+
+
+def _enriched_gguf_models() -> list[dict]:
+    return [_enrich_gguf_model(dict(row)) for row in list_gguf_models()]
+
+
+def _state_phone_hosts(state: Mapping | None, phones_override: set[str] | None = None) -> set[str]:
+    phone_hosts = set(phones_override or ())
+    if isinstance(state, Mapping):
+        for value in state.get("phone_hosts") or []:
+            text = str(value or "").strip()
+            if text:
+                phone_hosts.add(text)
+        for machine in state.get("machines") or []:
+            if not isinstance(machine, Mapping):
+                continue
+            if machine.get("mobile") or is_mobile_os(machine.get("os")):
+                for key in ("ip", "lan_ip", "tailscale_ip"):
+                    text = str(machine.get(key) or "").strip()
+                    if text:
+                        phone_hosts.add(text)
+    if PHONE_HOST:
+        phone_hosts.add(PHONE_HOST)
+    if PHONE_PROBE_HOST:
+        phone_hosts.add(PHONE_PROBE_HOST)
+    return phone_hosts
+
+
+def _preview_for_state(
+    state: Mapping | None,
+    model_id: str,
+    *,
+    mode: str | None = None,
+    ctx: int | None = None,
+    auto_distribute: bool | None = None,
+) -> dict:
+    state_map = state if isinstance(state, Mapping) else {}
+    rpc_devices = [
+        dict(row)
+        for row in (state_map.get("rpc") or [])
+        if isinstance(row, Mapping)
+    ]
+    online_value = state_map.get("online_worker_endpoints")
+    if isinstance(online_value, (list, tuple, set)):
+        online_endpoints = {str(ep) for ep in online_value if str(ep or "").strip()}
+    else:
+        online_endpoints = _online_worker_endpoints(
+            list(state_map.get("machines") or []), rpc_devices
+        )
+        active_ctx = _verified_placement_context(state_map.get("llama"))
+        if active_ctx.get("active"):
+            online_endpoints |= set(active_ctx.get("endpoints") or [])
+    resolved_mode = normalize_schedule_mode(
+        mode if mode is not None else state_map.get("schedule_mode")
+    )
+    try:
+        resolved_ctx = int(ctx if ctx is not None else (state_map.get("schedule_ctx") or 2048))
+    except (TypeError, ValueError):
+        resolved_ctx = 2048
+    resolved_auto = (
+        bool(auto_distribute)
+        if auto_distribute is not None
+        else bool(state_map.get("auto_distribute", True))
+    )
+    preview = build_placement_preview(
+        model_id,
+        rpc_devices=rpc_devices,
+        online_endpoints=online_endpoints,
+        phone_hosts=_state_phone_hosts(state_map),
+        mode=resolved_mode,
+        ctx=resolved_ctx,
+        auto_distribute=resolved_auto,
+    )
+    if isinstance(preview, dict):
+        excluded = list(preview.get("excluded") or [])
+        seen_mobile = {
+            _normalized_endpoint(str(row.get("endpoint") or ""))
+            for row in excluded
+            if isinstance(row, Mapping)
+        }
+        accounting = state_map.get("memory_accounting")
+        if isinstance(accounting, Mapping):
+            for row in accounting.get("mobile_candidates") or []:
+                if not isinstance(row, Mapping):
+                    continue
+                endpoint = str(row.get("endpoint") or "")
+                key = _normalized_endpoint(endpoint)
+                if not endpoint or key in seen_mobile:
+                    continue
+                excluded.append(
+                    {
+                        "endpoint": endpoint,
+                        "kind": row.get("kind") or "phone",
+                        "id": row.get("id") or "",
+                        "mobile": True,
+                        "candidate": True,
+                        "reason": "RPC qualification required",
+                    }
+                )
+                seen_mobile.add(key)
+        preview["excluded"] = excluded
+        preview = _enrich_preview_capacity(preview, accounting) or preview
+    return preview
+
+
+def _query_params(raw_path: str) -> dict[str, str]:
+    raw = str(raw_path or "")
+    query = raw.split("?", 1)[1] if "?" in raw else ""
+    params: dict[str, str] = {}
+    for key, values in urllib.parse.parse_qs(query, keep_blank_values=True).items():
+        if values:
+            params[key] = values[-1]
+    return params
+
+
+def _parse_bool_flag(value: object, default: bool = False) -> bool:
+    if value is None or value == "":
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _history_recent(limit: int = 50) -> list[dict]:
+    try:
+        return DEPLOYMENT_HISTORY.recent(limit=limit)
+    except Exception:  # noqa: BLE001 - history must never break state rendering
+        return []
+
+
+def _history_start(
+    request_id: str | None,
+    *,
+    model: str,
+    mode: str | None = None,
+    ctx: int | None = None,
+    fingerprint: str | None = None,
+) -> None:
+    if not request_id:
+        return
+    try:
+        DEPLOYMENT_HISTORY.start(
+            request_id,
+            model=model,
+            mode=mode,
+            ctx=ctx,
+            fingerprint=fingerprint,
+        )
+    except Exception:  # noqa: BLE001 - deployment must not fail on history I/O
+        pass
+
+
+def _history_update(request_id: str | None, **fields) -> None:
+    if not request_id:
+        return
+    try:
+        DEPLOYMENT_HISTORY.update(request_id, **fields)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _history_finish(
+    request_id: str | None,
+    status: str,
+    *,
+    message: str | None = None,
+    error: str | None = None,
+    hint: str | None = None,
+    placement_verification=None,
+    **extra,
+) -> None:
+    if not request_id:
+        return
+    try:
+        DEPLOYMENT_HISTORY.finish(
+            request_id,
+            status,
+            message=message,
+            error=error,
+            hint=hint,
+            placement_verification=placement_verification,
+            **extra,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _current_host_memory_samples() -> dict:
+    """Return host memory cap samples matching the latest preview snapshot."""
+    with _lock:
+        state = _cache.get("state")
+    if isinstance(state, Mapping):
+        host_memory = state.get("host_memory")
+        if isinstance(host_memory, Mapping):
+            samples = host_memory.get("samples")
+            if isinstance(samples, Mapping) and samples:
+                return {
+                    str(key): dict(value)
+                    for key, value in samples.items()
+                    if isinstance(value, Mapping)
+                }
+    try:
+        peers = cluster_peers(probe_lan=False)
+        registry_rows = _registry_rows()
+        total, free = memory_status()
+        srv = server_stats()
+        return _host_memory_samples(
+            peers,
+            registry_rows,
+            local_total=total,
+            local_free=free,
+            local_observed_at=_iso_timestamp(time.time()),
+            srv=srv,
+        )
+    except Exception:  # noqa: BLE001 - launch still runs admission on reported memory
+        return {}
+
+
+def _reconcile_launch_devices(devices: list[dict], phone_hosts: set[str] | None = None) -> list[dict]:
+    rows = [dict(row) for row in devices if isinstance(row, Mapping)]
+    samples = _current_host_memory_samples()
+    if samples:
+        rows, _meta = apply_host_memory_caps(rows, samples, phone_hosts=phone_hosts)
+    _correct_pool_kinds_in_rows(rows)
+    return rows
+
+
+def _enrich_preview_capacity(
+    preview: Mapping | None,
+    memory_accounting: Mapping | None,
+) -> dict | None:
+    if not isinstance(preview, Mapping):
+        return preview if preview is None else dict(preview)
+    result = dict(preview)
+    capacity = dict(result.get("capacity") or {}) if isinstance(result.get("capacity"), Mapping) else {}
+    accounting = memory_accounting if isinstance(memory_accounting, Mapping) else {}
+    if accounting:
+        for key in (
+            "physical_total_mib",
+            "reported_free_mib",
+            "allocatable_mib",
+            "deployable_count",
+            "excluded_count",
+            "mobile_candidate_count",
+            "safety_reserve_mib",
+            "kv_reserve_mib",
+            "compute_buffers_mib",
+            "rpc_overhead_mib",
+            "memory_sources",
+        ):
+            value = accounting.get(key)
+            if value is not None:
+                capacity[f"cluster_{key}" if key in {"allocatable_mib", "reported_free_mib"} else key] = value
+    result["capacity"] = capacity
+    return result
+
+
+def _preview_compat_payload(
+    preview: Mapping | None,
+    state: Mapping | None = None,
+) -> dict:
+    preview_map = dict(preview) if isinstance(preview, Mapping) else {}
+    state_map = dict(state) if isinstance(state, Mapping) else {}
+    plan = preview_map.get("plan")
+    if not isinstance(plan, dict):
+        plan = state_map.get("schedule_plan")
+    model_info = preview_map.get("model") if isinstance(preview_map.get("model"), Mapping) else {}
+    model_id = (
+        model_info.get("model_id")
+        or model_info.get("id")
+        or preview_map.get("model_id")
+        or state_map.get("schedule_model")
+        or ""
+    )
+    capacity = preview_map.get("capacity") if isinstance(preview_map.get("capacity"), Mapping) else {}
+    ok = bool(preview_map.get("ok")) and bool(isinstance(plan, dict) and plan.get("ok"))
+    payload = dict(preview_map)
+    payload.update(
+        {
+            "ok": ok,
+            "mode": preview_map.get("mode") or state_map.get("schedule_mode") or "fastest",
+            "model": str(model_id or ""),
+            "plan": plan if isinstance(plan, dict) else None,
+            "excluded_devices": list(
+                preview_map.get("excluded")
+                or (plan or {}).get("excluded")
+                or state_map.get("excluded_devices")
+                or []
+            ),
+            "memory_total_free_bytes": state_map.get("memory_total_free_bytes"),
+            "memory_online_workers_bytes": state_map.get("memory_online_workers_bytes"),
+            "memory_available_for_model_bytes": state_map.get("memory_available_for_model_bytes"),
+            "layer_note": state_map.get("layer_note") or "",
+            "error": preview_map.get("error")
+            or (plan or {}).get("error")
+            or (capacity.get("message") if not ok else None),
+            "capacity": dict(capacity) if capacity else None,
+        }
+    )
+    return payload
+
+
+def _preview_request_params(
+    raw: Mapping | None,
+    *,
+    fallback_model: str = "",
+    fallback_mode: str = "fastest",
+    fallback_ctx: int = 2048,
+    fallback_auto: bool = True,
+) -> tuple[str, str, int, bool]:
+    body = raw if isinstance(raw, Mapping) else {}
+    model = body.get("model")
+    model_id = str(model).strip() if isinstance(model, str) else ""
+    if not model_id:
+        model_id = str(fallback_model or "").strip()
+    mode = normalize_schedule_mode(
+        str(body.get("mode") or body.get("schedule_mode") or fallback_mode or "fastest")
+    )
+    raw_ctx = body.get("ctx", body.get("context"))
+    if raw_ctx is None or raw_ctx == "":
+        ctx = int(fallback_ctx or 2048)
+    else:
+        try:
+            ctx = int(raw_ctx)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Context must be a number.") from exc
+    auto_value = body.get("auto_distribute")
+    if auto_value is None:
+        auto = bool(fallback_auto)
+    else:
+        auto = _parse_bool_flag(auto_value, fallback_auto)
+    return model_id, mode, ctx, auto
+
+
 def _model_size_mib(model_id: str) -> float | None:
     """Resolve catalog/disk size for a GGUF id; None if unknown / unset."""
     text = (model_id or "").strip()
@@ -2595,6 +3088,154 @@ def _devices_for_normalized_endpoints(
     return out
 
 
+def _peer_host_keys(peer: Mapping) -> set[str]:
+    keys: set[str] = set()
+    values: list[object] = [
+        peer.get("ip"),
+        peer.get("lan_ip"),
+        peer.get("tailscale_ip"),
+        peer.get("endpoint"),
+        peer.get("rpc_endpoint"),
+        peer.get("lan_endpoint"),
+        peer.get("tailscale_endpoint"),
+    ]
+    endpoints = peer.get("endpoints")
+    if isinstance(endpoints, Mapping):
+        values.extend(endpoints.values())
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        keys.add(text.lower())
+        parsed = endpoint_host_port(text)
+        host = parsed[0] if parsed else text.rsplit(":", 1)[0]
+        if host:
+            keys.add(host.strip("[]").lower())
+    return {key for key in keys if key}
+
+
+def _registry_row_memory(row: Mapping | None) -> dict | None:
+    if not isinstance(row, Mapping):
+        return None
+    if (
+        row.get("stale") is True
+        or row.get("metrics_stale") is True
+        or str(row.get("agent_state") or "").lower() in {"offline", "stale"}
+    ):
+        return None
+    metrics = row.get("metrics")
+    if not isinstance(metrics, Mapping):
+        return None
+    available = _positive_metric(
+        metrics,
+        ("memory_available_mib", "memory_available_mb", "available_ram_mib", "ram_available_mib"),
+    )
+    total = _positive_metric(
+        metrics,
+        ("memory_total_mib", "memory_total_mb", "total_ram_mib", "ram_total_mib"),
+    )
+    if available is None:
+        return None
+    raw_reserve = metrics.get("memory_reserve_mib", metrics.get("reserve_ram_mib"))
+    reserve: float | None = None
+    if not isinstance(raw_reserve, bool) and isinstance(raw_reserve, (int, float)):
+        candidate = float(raw_reserve)
+        if candidate == candidate and candidate >= 0:
+            reserve = candidate
+    observed = (
+        row.get("metrics_observed_at")
+        or row.get("last_heartbeat_at")
+        or row.get("updated_at")
+    )
+    return {
+        "available_mib": float(available),
+        "total_mib": float(total) if total is not None else None,
+        "reserve_mib": reserve,
+        "source": "worker_registry",
+        "observed_at": _iso_timestamp(observed),
+        "stale": False,
+    }
+
+
+def _host_memory_samples(
+    peers: list[dict],
+    registry_rows: list[dict],
+    *,
+    local_total: int,
+    local_free: int,
+    local_observed_at: str | None,
+    srv: Mapping,
+) -> dict[str, dict]:
+    """Build pure OS/worker memory samples for host-RAM pool caps."""
+    samples: dict[str, dict] = {}
+    server_keys = {"127.0.0.1", "localhost", "::1"}
+    for raw in (SERVER_ENDPOINT, SERVER_PROBE_HOST):
+        parsed = endpoint_host_port(str(raw or ""))
+        host = parsed[0] if parsed else str(raw or "").strip()
+        if host:
+            server_keys.add(host.strip("[]").lower())
+    for peer in peers:
+        if SERVER_NAME and str(peer.get("name") or "") == SERVER_NAME:
+            server_keys.update(_peer_host_keys(peer))
+    available_bytes = local_free
+    if not available_bytes and isinstance(srv, Mapping) and srv.get("ok"):
+        try:
+            available_bytes = int(srv.get("free") or 0)
+        except (TypeError, ValueError):
+            available_bytes = 0
+    if available_bytes > 0:
+        try:
+            reserve_mib = max(
+                0.0,
+                float(env("COMPUTE_KOMBINAT_LINUX_MEMORY_RESERVE_MIB", "0") or "0"),
+            )
+        except (TypeError, ValueError):
+            reserve_mib = 0.0
+        sample = {
+            "available_mib": available_bytes / (1024 * 1024),
+            "total_mib": (
+                local_total / (1024 * 1024)
+                if local_total > 0
+                else None
+            ),
+            "reserve_mib": reserve_mib,
+            "source": "os_memory_status",
+            "observed_at": local_observed_at,
+            "stale": False,
+        }
+        for key in server_keys:
+            samples[key] = dict(sample)
+    try:
+        default_reserve = max(
+            0.0,
+            float(env("COMPUTE_KOMBINAT_WINDOWS_MEMORY_RESERVE_MIB", "0") or "0"),
+        )
+    except (TypeError, ValueError):
+        default_reserve = 0.0
+    seen_peer_names: set[str] = set()
+    for peer in peers:
+        name = str(peer.get("name") or "")
+        if name in seen_peer_names:
+            continue
+        if is_mobile_os(peer.get("os")) or (PHONE_NAME and name == PHONE_NAME):
+            continue
+        if SERVER_NAME and name == SERVER_NAME:
+            continue
+        row = _fresh_registry_row_for_peer(peer, registry_rows)
+        memory = _registry_row_memory(row)
+        if memory is None:
+            continue
+        if memory.get("reserve_mib") is None:
+            memory["reserve_mib"] = default_reserve
+        keys = _peer_host_keys(peer)
+        if isinstance(row, Mapping):
+            keys.update(_peer_host_keys(row))
+        for key in keys:
+            samples[key] = dict(memory)
+        seen_peer_names.add(name)
+    return samples
+
+
 def _apply_resource_telemetry(
     item: dict,
     devs: list[dict],
@@ -2819,6 +3460,22 @@ def build_state(*, refresh_scope: str = "all") -> dict:
     if srv.get("stale") is True:
         server_stats_observed_at = None
 
+    with _lock:
+        phone_hosts = set(_cache.get("phone_hosts") or set())
+        scan_message_text = _cache.get("scan_message") or ""
+        schedule_mode = normalize_schedule_mode(_cache.get("schedule_mode"))
+        schedule_model = str(_cache.get("schedule_model") or "")
+        schedule_ctx = int(_cache.get("schedule_ctx") or 2048)
+        auto_distribute = bool(_cache.get("auto_distribute", True))
+        cached_plan = _cache.get("schedule_plan")
+    if PHONE_HOST:
+        phone_hosts.add(PHONE_HOST)
+    if PHONE_PROBE_HOST:
+        phone_hosts.add(PHONE_PROBE_HOST)
+    for peer in peers:
+        if is_mobile_os(peer.get("os")) or peer["name"] == PHONE_NAME:
+            phone_hosts.add(peer["ip"])
+
     llama = llama_status()
     active_ctx = _verified_placement_context(llama)
     rpc = [
@@ -2856,6 +3513,20 @@ def build_state(*, refresh_scope: str = "all") -> dict:
             )
             rpc.append(row)
 
+    host_memory_samples = _host_memory_samples(
+        peers,
+        registry_rows,
+        local_total=local_total,
+        local_free=local_free,
+        local_observed_at=local_memory_observed_at,
+        srv=srv,
+    )
+    rpc, host_memory_caps = apply_host_memory_caps(
+        rpc,
+        host_memory_samples,
+        phone_hosts=phone_hosts,
+    )
+
     fresh_probe_rows = [
         row for row in rpc if row.get("observation_source") == "rpc_probe"
     ]
@@ -2891,21 +3562,6 @@ def build_state(*, refresh_scope: str = "all") -> dict:
             continue
         by_endpoint.setdefault(endpoint, []).append(dev)
         by_endpoint_norm.setdefault(_normalized_endpoint(endpoint), []).append(dev)
-
-    with _lock:
-        phone_hosts = set(_cache.get("phone_hosts") or set())
-        scan_message_text = _cache.get("scan_message") or ""
-        schedule_mode = normalize_schedule_mode(_cache.get("schedule_mode"))
-        schedule_model = str(_cache.get("schedule_model") or "")
-        auto_distribute = bool(_cache.get("auto_distribute", True))
-        cached_plan = _cache.get("schedule_plan")
-    if PHONE_HOST:
-        phone_hosts.add(PHONE_HOST)
-    if PHONE_PROBE_HOST:
-        phone_hosts.add(PHONE_PROBE_HOST)
-    for peer in peers:
-        if is_mobile_os(peer.get("os")) or peer["name"] == PHONE_NAME:
-            phone_hosts.add(peer["ip"])
 
     live_by_ip: dict[str, list[dict]] = {}
     live_by_name: dict[str, list[dict]] = {}
@@ -3009,6 +3665,15 @@ def build_state(*, refresh_scope: str = "all") -> dict:
                     ]
             else:
                 _apply_resource_telemetry(item, pc_devs, active_ctx=active_ctx)
+            registry_row = _fresh_registry_row_for_peer(peer, registry_rows)
+            os_memory = _registry_row_memory(registry_row)
+            if os_memory is not None:
+                if os_memory.get("total_mib"):
+                    item["ram_total"] = int(float(os_memory["total_mib"]) * 1024 * 1024)
+                item["ram_free"] = int(float(os_memory["available_mib"]) * 1024 * 1024)
+                item["memory_source"] = "worker_registry"
+                item["resource_observed_at"] = os_memory.get("observed_at")
+                item["memory_reserve_mib"] = os_memory.get("reserve_mib")
             local_hits = [row for row in hits if row["endpoint"].startswith("127.0.0.1:")]
             item.update(
                 local_pc_worker_status(
@@ -3253,57 +3918,39 @@ def build_state(*, refresh_scope: str = "all") -> dict:
     if active_ctx.get("active"):
         online_endpoints |= set(active_ctx.get("endpoints") or [])
     model_mib = _model_size_mib(schedule_model)
-    preview_mib = model_mib if model_mib is not None else SPLIT_MODEL_MIB
     available_for_model_bytes: int | None = None
     excluded_devices: list[dict] = []
     schedule_plan: dict | None = None
+    placement_preview: dict | None = None
 
     split_by_endpoint: dict[str, list[dict]] = {}
-    if online_endpoints and (auto_distribute or model_mib is not None):
-        try:
-            plan = schedule_layers(
-                rpc,
-                model_mib=preview_mib,
-                n_layers=max(1, int(round(preview_mib / 80.0))),
-                mode=schedule_mode,  # type: ignore[arg-type]
-                phone_hosts=phone_hosts,
-                online_endpoints=online_endpoints,
-                min_devices=1 if len(online_endpoints) < 2 else 2,
-            )
-            schedule_plan = plan.as_dict()
-            excluded_devices = list(plan.excluded)
-            if model_mib is not None and plan.ok:
-                available_for_model_bytes = int(plan.have_mib * 1024 * 1024)
-            if plan.ok:
-                for dev in plan.devices:
+    if schedule_model:
+        placement_preview = build_placement_preview(
+            schedule_model,
+            rpc_devices=rpc,
+            online_endpoints=online_endpoints,
+            phone_hosts=phone_hosts,
+            mode=schedule_mode,
+            ctx=schedule_ctx,
+            auto_distribute=auto_distribute,
+        )
+        candidate_plan = placement_preview.get("plan")
+        schedule_plan = candidate_plan if isinstance(candidate_plan, dict) else None
+        excluded_devices = list(
+            placement_preview.get("excluded")
+            or (schedule_plan or {}).get("excluded")
+            or []
+        )
+        if isinstance(schedule_plan, dict) and schedule_plan.get("ok"):
+            try:
+                available_for_model_bytes = int(
+                    float(schedule_plan.get("have_mib") or 0) * 1024 * 1024
+                )
+            except (TypeError, ValueError):
+                available_for_model_bytes = None
+            for dev in schedule_plan.get("devices") or []:
+                if isinstance(dev, dict) and dev.get("endpoint"):
                     split_by_endpoint.setdefault(dev["endpoint"], []).append(dev)
-        except Exception:  # noqa: BLE001
-            # Fall back to cached optimize result if live schedule fails.
-            if isinstance(cached_plan, dict):
-                schedule_plan = cached_plan
-                excluded_devices = list(cached_plan.get("excluded") or [])
-                for dev in cached_plan.get("devices") or []:
-                    if not isinstance(dev, dict):
-                        continue
-                    split_by_endpoint.setdefault(dev["endpoint"], []).append(dev)
-                if model_mib is not None and cached_plan.get("ok"):
-                    have = cached_plan.get("have_mib")
-                    if have is not None:
-                        available_for_model_bytes = int(float(have) * 1024 * 1024)
-    elif isinstance(cached_plan, dict):
-        schedule_plan = cached_plan
-        excluded_devices = list(cached_plan.get("excluded") or [])
-        for dev in cached_plan.get("devices") or []:
-            if not isinstance(dev, dict):
-                continue
-            endpoint = dev.get("endpoint")
-            if not endpoint or endpoint not in online_endpoints:
-                continue
-            split_by_endpoint.setdefault(endpoint, []).append(dev)
-        if model_mib is not None and cached_plan.get("ok"):
-            have = cached_plan.get("have_mib")
-            if have is not None:
-                available_for_model_bytes = int(float(have) * 1024 * 1024)
 
     if isinstance(schedule_plan, dict):
         _correct_pool_kinds_in_rows(schedule_plan.get("devices"))
@@ -3375,6 +4022,12 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         if active_verified:
             item["online"] = True
             item["worker"] = "up"
+            # A verified active placement proves the data plane is reachable
+            # even when a separate discovery/health probe is blocked or
+            # timing out (common for a Windows worker during inference).
+            if not item.get("lan_online"):
+                item["lan_online_source"] = "verified_placement"
+            item["lan_online"] = True
             if any(row.get("probe_blocked") for row in matching_worker_rows):
                 item["probe_blocked"] = True
             item["inference_member"] = True
@@ -3504,7 +4157,14 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         machines,
         available_for_model_bytes=available_for_model_bytes,
     )
-    kv_preview = max(32.0, 64.0)  # matches schedule_layers default at ctx=2048
+    try:
+        kv_preview = float((schedule_plan or {}).get("kv_mib") or 64.0)
+    except (TypeError, ValueError):
+        kv_preview = 64.0
+    if isinstance(schedule_plan, dict) and schedule_plan.get("weight_mib") is not None:
+        model_weight_mib: float | None = float(schedule_plan["weight_mib"])
+    else:
+        model_weight_mib = model_mib
     handshake_failed_eps = {
         str(row["endpoint"])
         for row in workers_status
@@ -3524,8 +4184,11 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         configured_endpoints=configured_rpc_endpoints(),
         handshake_failed_endpoints=handshake_failed_eps,
         kv_mib_total=kv_preview,
-        model_weight_mib=model_mib if model_mib is not None else preview_mib,
+        model_weight_mib=model_weight_mib,
     ).as_dict()
+    memory_accounting["host_memory"] = host_memory_caps
+    if isinstance(placement_preview, Mapping):
+        placement_preview = _enrich_preview_capacity(placement_preview, memory_accounting)
     _correct_pool_kinds_in_rows(memory_accounting.get("endpoints"))
     _correct_pool_kinds_in_rows(memory_accounting.get("excluded"))
     rpc_by_norm: dict[str, dict] = {}
@@ -3539,7 +4202,15 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         source_row = rpc_by_norm.get(_normalized_endpoint(str(endpoint_row.get("endpoint") or "")))
         if not source_row:
             continue
-        for key in ("observation_source", "provenance", "observed_at", "memory_source"):
+        for key in (
+            "observation_source",
+            "provenance",
+            "observed_at",
+            "memory_source",
+            "memory_cap",
+            "memory_observed_at",
+            "memory_fresh",
+        ):
             if source_row.get(key) is not None and key not in endpoint_row:
                 endpoint_row[key] = source_row[key]
 
@@ -3611,13 +4282,18 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         "workers_up": sum(1 for m in machines if m.get("worker") == "up"),
         **memory,
         "memory_accounting": memory_accounting,
+        "host_memory": host_memory_caps,
+        "online_worker_endpoints": sorted(online_endpoints),
+        "phone_hosts": sorted(phone_hosts),
         "schedule_mode": schedule_mode,
         "schedule_model": schedule_model,
+        "schedule_ctx": schedule_ctx,
         "launch_profile": LAUNCH_PROFILE_NAME,
         **adaptive_state,
         "auto_distribute": auto_distribute,
         "excluded_devices": excluded_devices,
         "schedule_plan": schedule_plan,
+        "placement_preview": placement_preview,
         "rpc": rpc,
         "mdns_services": mdns_rows,
         "workers_status": workers_status,
@@ -3627,7 +4303,7 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         "ollama": ollama,
         "ollama_bind": listen_addresses(11434),
         "llama": llama,
-        "gguf_models": list_gguf_models(),
+        "gguf_models": _enriched_gguf_models(),
         "cluster_models": [
             {
                 "name": "stories15M Q4_0",
@@ -3825,6 +4501,8 @@ def current_state() -> dict:
         # directly here; llama_status() also reads coordinator state and can
         # contend with the load thread while it is finalizing diagnostics.
         reconciled = False
+        reconciled_request_id = None
+        reconciled_message = None
         with _lock:
             if (
                 _job.get("running")
@@ -3832,11 +4510,17 @@ def current_state() -> dict:
                 and _healthy_model_matches_job(str(_job.get("model") or ""))
             ):
                 label = _job.get("model")
+                now = time.time()
+                reconciled_message = f"{label} is ready at {llama_base_url()}."
                 _job.update(
                     running=False,
                     ok=True,
-                    message=f"{label} is ready at {llama_base_url()}.",
+                    message=reconciled_message,
+                    stage=load_lifecycle.STAGE_READY,
+                    finished_at=now,
+                    updated_at=now,
                 )
+                reconciled_request_id = _job.get("request_id")
                 reconciled = True
             snapshot["job"] = dict(_job)
         if reconciled:
@@ -3849,6 +4533,17 @@ def current_state() -> dict:
                 state_source="live_process",
             )
             snapshot["llama"] = live
+            _history_update(
+                reconciled_request_id,
+                stage=load_lifecycle.STAGE_READY,
+                status="completed",
+                message=reconciled_message,
+            )
+            _history_finish(
+                reconciled_request_id,
+                "completed",
+                message=reconciled_message,
+            )
         return _state_snapshot(snapshot)
 
     cached = _cache.get("state")
@@ -4053,11 +4748,24 @@ class JobCancelled(RuntimeError):
 
 
 def _update_job_stage(stage: str | None, message: str | None = None) -> None:
+    now = time.time()
     with _lock:
         if stage is not None:
             _job["stage"] = stage
         if message is not None:
             _job["message"] = message
+        _job["updated_at"] = now
+        request_id = _job.get("request_id")
+    if request_id and stage:
+        status = {
+            load_lifecycle.STAGE_READY: "completed",
+            load_lifecycle.STAGE_FAILED: "failed",
+            load_lifecycle.STAGE_CANCELLED: "cancelled",
+        }.get(stage, "running")
+        fields: dict = {"stage": stage, "status": status}
+        if message is not None:
+            fields["message"] = message
+        _history_update(str(request_id), **fields)
 
 
 def _failure_category_for_error(message: str) -> str:
@@ -4074,6 +4782,7 @@ def _failure_category_for_error(message: str) -> str:
 
 
 def _mark_job_cancelled() -> None:
+    now = time.time()
     with _lock:
         _job.update(
             running=False,
@@ -4082,7 +4791,8 @@ def _mark_job_cancelled() -> None:
             cancel_requested=True,
             message="Load cancelled by operator.",
             stage=load_lifecycle.STAGE_CANCELLED,
-            finished_at=time.time(),
+            finished_at=now,
+            updated_at=now,
             hint=load_lifecycle.FAILURE_HINTS.get("cancelled"),
             failure=load_lifecycle.failure_metadata(
                 "Load cancelled by operator.",
@@ -4118,18 +4828,28 @@ def run_job(
     ctx: int = 2048,
     schedule_mode: str | None = None,
     profile_name: str | None = None,
+    request_id: str | None = None,
 ) -> None:
     _invalidate_state_cache()
+    now = time.time()
     with _lock:
         _job.update(
             stage=load_lifecycle.STAGE_VALIDATING_MODEL,
-            started_at=_job.get("started_at") or time.time(),
+            started_at=_job.get("started_at") or now,
             finished_at=None,
+            updated_at=now,
+            request_id=request_id if request_id is not None else _job.get("request_id"),
             cancel_requested=False,
             cancelled=False,
             hint=None,
             failure=None,
         )
+        active_request_id = _job.get("request_id")
+    _update_job_stage(
+        load_lifecycle.STAGE_VALIDATING_MODEL,
+        "Validating model path and GGUF metadata…",
+    )
+    resolved_placement_verification = None
     try:
         if CANCEL_LOAD.is_set():
             raise JobCancelled()
@@ -4162,43 +4882,76 @@ def run_job(
             core_refresh_rpc = lambda force=False: refresh_rpc(
                 force=force, scope=refresh_scope
             )
+
+            def _joint_list_devices_capped(targets: str) -> list[dict]:
+                return _reconcile_launch_devices(
+                    _list_rpc_devices(targets),
+                    phone_hosts,
+                )
+
             _update_job_stage(
                 load_job_first_stage(action),
                 "Connecting workers and loading model…",
             )
-            message = load_llama_model(
-                model,
-                ctx,
-                rpc_targets=core_rpc_targets,
-                refresh_rpc=core_refresh_rpc,
-                phone_hosts=phone_hosts,
-                schedule_mode=mode,
-                joint_list_devices=_list_rpc_devices,
-                profile=profile,
-                load_failure_observer=observe_load_failure,
-                wait_timeout=LLAMA_LOAD_TIMEOUT,
-            )
+            load_kwargs = {
+                "rpc_targets": core_rpc_targets,
+                "refresh_rpc": core_refresh_rpc,
+                "phone_hosts": phone_hosts,
+                "schedule_mode": mode,
+                "joint_list_devices": _joint_list_devices_capped,
+                "profile": profile,
+                "load_failure_observer": observe_load_failure,
+                "wait_timeout": LLAMA_LOAD_TIMEOUT,
+                "stage_observer": _update_job_stage,
+                "cancel_check": CANCEL_LOAD.is_set,
+                "canary_runner": run_inference_canary,
+            }
+            try:
+                message = load_llama_model(
+                    model,
+                    ctx,
+                    **load_kwargs,
+                )
+            except TypeError as exc:
+                # Preserve compatibility with test doubles patched onto
+                # server.load_llama_model that only accept the historical kwargs.
+                extra_kwargs = ("stage_observer", "cancel_check", "canary_runner")
+                if not any(name in str(exc) for name in extra_kwargs):
+                    raise
+                minimal = {
+                    key: value
+                    for key, value in load_kwargs.items()
+                    if key not in set(extra_kwargs)
+                }
+                message = load_llama_model(model, ctx, **minimal)
             if CANCEL_LOAD.is_set():
                 try:
                     unload_llama()
                 except Exception:  # noqa: BLE001
                     pass
                 raise JobCancelled()
-            _update_job_stage(
-                load_lifecycle.STAGE_VERIFYING_PLACEMENT,
-                "Verifying runtime placement…",
+            try:
+                status_after_load = llama_status()
+            except Exception:  # noqa: BLE001
+                status_after_load = {}
+            resolved_placement_verification = (
+                status_after_load.get("placement_verification")
+                if isinstance(status_after_load, Mapping)
+                else None
             )
         elif action == "llama_unload":
             message = unload_llama()
         else:
             raise ValueError(action)
+        finished = time.time()
         with _lock:
             _job.update(
                 running=False,
                 ok=True,
                 message=message,
                 stage=load_lifecycle.STAGE_READY if action == "llama_load" else _job.get("stage"),
-                finished_at=time.time(),
+                finished_at=finished,
+                updated_at=finished,
                 cancel_requested=False,
                 cancelled=False,
                 hint=None,
@@ -4215,13 +4968,58 @@ def run_job(
                     healthy=True,
                     model=model,
                     state_source="live_process",
-                    placement_verification="unavailable",
+                    placement_verification=resolved_placement_verification or "unavailable",
                 )
                 state["llama"] = live
+        if action == "llama_load":
+            actual_layers = None
+            try:
+                status_snapshot = llama_status()
+            except Exception:  # noqa: BLE001
+                status_snapshot = {}
+            if isinstance(status_snapshot, Mapping):
+                actual_alloc = status_snapshot.get("actual_allocation") or status_snapshot.get("actual") or {}
+                devices = actual_alloc.get("devices") if isinstance(actual_alloc, Mapping) else None
+                if isinstance(devices, list) and devices:
+                    rows = {}
+                    for device in devices:
+                        if not isinstance(device, Mapping):
+                            continue
+                        key = str(device.get("id") or device.get("endpoint") or "").strip()
+                        if key and device.get("layers") is not None:
+                            rows[key] = device.get("layers")
+                    if rows:
+                        actual_layers = rows
+            _history_update(
+                active_request_id,
+                stage=load_lifecycle.STAGE_READY,
+                status="completed",
+                message=message,
+                placement_verification=resolved_placement_verification,
+                profile=profile_name or LAUNCH_PROFILE_NAME,
+                layers=actual_layers,
+            )
+            _history_finish(
+                active_request_id,
+                "completed",
+                message=message,
+                placement_verification=resolved_placement_verification,
+            )
         _invalidate_state_cache()
         _schedule_post_job_refresh()
-    except JobCancelled:
+    except (JobCancelled, LoadCancelled):
         _mark_job_cancelled()
+        with _lock:
+            cancelled_message = _job.get("message")
+            cancelled_hint = _job.get("hint")
+        _history_finish(
+            active_request_id,
+            "cancelled",
+            message=str(cancelled_message or "Load cancelled by operator."),
+            error=str(cancelled_message or "Load cancelled by operator."),
+            hint=cancelled_hint,
+            **({"extra": {"cancelled": True}}),
+        )
         _invalidate_state_cache()
         _schedule_post_job_refresh()
     except Exception as exc:  # noqa: BLE001 - surface the failure in the dashboard
@@ -4234,17 +5032,30 @@ def run_job(
             category=category,
             stage=current_stage,
         )
+        finished = time.time()
         with _lock:
             _job.update(
                 running=False,
                 ok=False,
                 message=message,
                 stage=load_lifecycle.STAGE_FAILED,
-                finished_at=time.time(),
+                finished_at=finished,
+                updated_at=finished,
                 hint=failure.get("hint"),
                 failure=failure,
                 cancelled=CANCEL_LOAD.is_set(),
             )
+        _history_finish(
+            active_request_id,
+            "failed",
+            message=message,
+            error=message,
+            hint=failure.get("hint"),
+            extra={
+                "failed_stage": current_stage,
+                "category": category,
+            },
+        )
         _invalidate_state_cache()
         _schedule_post_job_refresh()
 
@@ -4690,7 +5501,10 @@ class Handler(BaseHTTPRequestHandler):
             allow_trusted_networks_for_admin=ALLOW_TRUSTED_LAN_ADMIN,
         )
         if path.startswith("/api/") and path != "/api/auth/session" and not authorized:
-            self._send(401, {"error": "dashboard authorization required"}, "application/json")
+            if is_admin_route(self.path, "GET"):
+                self._send(401, _auth_required_payload(), "application/json")
+            else:
+                self._send(401, {"error": "dashboard authorization required"}, "application/json")
             return
         if path == "/login":
             login_authorized = authorize_admin_request(
@@ -4709,8 +5523,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             self._send(200, """<!doctype html><meta charset='utf-8'><title>Compute Kombinat login</title>
-<style>body{font:16px system-ui;max-width:28rem;margin:15vh auto;background:#10140f;color:#f3e7bd;padding:2rem}input,button{font:inherit;padding:.6rem;margin:.4rem 0;width:100%}button{cursor:pointer}</style>
-<h1>Compute Kombinat</h1><p>Enter the dashboard access token.</p><form id='f'><input id='t' type='password' autocomplete='current-password' required><button>Sign in</button></form><p id='e'></p><script>const form=document.getElementById('f'),field=document.getElementById('t'),error=document.getElementById('e');form.addEventListener('submit',async event=>{event.preventDefault();const response=await fetch('/api/auth/session',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:field.value.trim()})});if(response.ok)location.href='/';else error.textContent='Access denied';});</script>""", "text/html; charset=utf-8")
+<style>body{font:16px system-ui;max-width:28rem;margin:15vh auto;background:#10140f;color:#f3e7bd;padding:2rem}input,button{font:inherit;padding:.6rem;margin:.4rem 0;width:100%}button{cursor:pointer}.remember{display:flex;align-items:center;gap:.5rem}.remember input{width:auto;margin:0}</style>
+<h1>Compute Kombinat</h1><p>Enter the dashboard access token.</p><form id='f'><input id='t' type='password' autocomplete='current-password' required><label class='remember'><input id='r' type='checkbox' checked> Remember this workstation</label><button>Sign in</button></form><p id='e'></p><script>const form=document.getElementById('f'),field=document.getElementById('t'),remember=document.getElementById('r'),error=document.getElementById('e');form.addEventListener('submit',async event=>{event.preventDefault();const response=await fetch('/api/auth/session',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:field.value.trim(),remember:remember.checked})});if(response.ok)location.href='/';else error.textContent='Access denied';});</script>""", "text/html; charset=utf-8")
+            return
+        if path == "/api/auth/session":
+            self._send(
+                200,
+                {"ok": True, "auth": _auth_status(headers, client_ip)},
+                "application/json",
+            )
             return
         if path == "/api/v1/workers":
             self._send(200, {"schema_version": 1, "workers": WORKER_REGISTRY.snapshot()}, "application/json")
@@ -4753,6 +5574,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 state = dict(current_state())
                 state["backend_info"] = backend_info_payload()
+                state["auth"] = _auth_status(headers, client_ip)
+                state["deployment_history"] = _history_recent(50)
                 self._send(200, state, "application/json")
             except Exception as exc:  # noqa: BLE001
                 self._send(500, {"error": str(exc)}, "application/json")
@@ -4760,7 +5583,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             self._send(200, {
                 "schema_version": 1,
-                "models": list_gguf_models(),
+                "models": _enriched_gguf_models(),
                 "download": llama_status().get("download", {}),
                 "models_dir": llama_status().get("models_dir"),
             }, "application/json")
@@ -4777,29 +5600,76 @@ class Handler(BaseHTTPRequestHandler):
                 limit = 100
             self._send(200, benchmark_history_payload(limit), "application/json")
             return
+        if path == "/api/deployments/history":
+            params = _query_params(self.path)
+            try:
+                limit = int(params.get("limit", "50") or "50")
+            except (TypeError, ValueError):
+                limit = 50
+            limit = max(1, min(500, limit))
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "schema_version": 1,
+                    "deployments": _history_recent(limit),
+                },
+                "application/json",
+            )
+            return
+        if path == "/api/placement/preview":
+            params = _query_params(self.path)
+            fallback_cache = _cache
+            try:
+                model_id, mode, ctx, auto = _preview_request_params(
+                    {
+                        **params,
+                        "model": params.get("model"),
+                    },
+                    fallback_model=str(fallback_cache.get("schedule_model") or ""),
+                    fallback_mode=str(fallback_cache.get("schedule_mode") or "fastest"),
+                    fallback_ctx=int(fallback_cache.get("schedule_ctx") or 2048),
+                    fallback_auto=bool(fallback_cache.get("auto_distribute", True)),
+                )
+            except ValueError as exc:
+                self._send(
+                    400,
+                    {"ok": False, "available": False, "error": str(exc)},
+                    "application/json",
+                )
+                return
+            if not model_id:
+                self._send(
+                    400,
+                    {"ok": False, "available": False, "error": "Choose a model first."},
+                    "application/json",
+                )
+                return
+            try:
+                preview = _preview_for_state(
+                    current_state(),
+                    model_id,
+                    mode=mode,
+                    ctx=ctx,
+                    auto_distribute=auto,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._send(500, {"ok": False, "error": str(exc)}, "application/json")
+                return
+            self._send(200, preview, "application/json")
+            return
         if path == "/api/layers/optimize":
-            # GET returns the latest preview; optional ?model=&mode= refreshes it.
-            query = ""
-            if "?" in self.path:
-                query = self.path.split("?", 1)[1]
-            params: dict[str, str] = {}
-            for chunk in query.split("&"):
-                if not chunk or "=" not in chunk:
-                    continue
-                key, _, value = chunk.partition("=")
-                params[key] = urllib.parse.unquote_plus(value)
-            if params.get("model") is not None or params.get("mode") is not None:
-                body = {
-                    "model": params.get("model"),
-                    "mode": params.get("mode"),
-                }
-                if "auto_distribute" in params:
-                    body["auto_distribute"] = params.get("auto_distribute", "").lower() in {
-                        "1",
-                        "true",
-                        "yes",
-                    }
-                self._optimize_layers(body)
+            # GET returns the latest preview; optional query refreshes it.
+            params = _query_params(self.path)
+            if any(
+                key in params
+                for key in ("model", "mode", "ctx", "context", "auto_distribute")
+            ):
+                body: dict = {}
+                for key in ("model", "mode", "ctx", "context", "auto_distribute"):
+                    if key in params:
+                        body[key] = params[key]
+                self._with_slot(lambda: self._optimize_layers(body))
             else:
                 self._optimize_layers_status()
             return
@@ -4858,21 +5728,43 @@ class Handler(BaseHTTPRequestHandler):
                 authorization=headers.get("Authorization"),
                 cookie_header=headers.get("Cookie"),
             ):
-                session_id = issue_session()
-                cookie_flags = " HttpOnly; SameSite=Strict; Path=/"
-                if TLS_CERT and TLS_KEY:
-                    cookie_flags += "; Secure"
+                remember = data.get("remember")
+                remember_session = remember is True or (
+                    isinstance(remember, str)
+                    and remember.strip().lower() in {"1", "true", "yes", "on"}
+                )
+                ttl_seconds = resolve_session_ttl(remember_session)
+                session_id = issue_session(ttl_seconds=ttl_seconds)
+                secure_cookie = bool(TLS_CERT and TLS_KEY)
+                cookie_header = session_cookie_header(
+                    session_id,
+                    secure=secure_cookie,
+                    max_age=int(ttl_seconds) if remember_session else None,
+                )
                 self._send(
                     200,
-                    {"ok": True},
+                    {
+                        "ok": True,
+                        "auth": {
+                            "viewer": True,
+                            "admin": True,
+                            "authenticated": True,
+                            "token_configured": bool(str(AUTH_TOKEN or "").strip()),
+                            "login_url": "/login",
+                            "role": "administrator",
+                        },
+                    },
                     "application/json",
-                    {"Set-Cookie": f"{SESSION_COOKIE_NAME}={session_id};{cookie_flags}"},
+                    {"Set-Cookie": cookie_header},
                 )
             else:
                 self._send(401, {"error": "invalid dashboard token"}, "application/json")
             return
         if self.path.startswith("/api/") and not authorized:
-            self._send(401, {"error": "dashboard authorization required"}, "application/json")
+            if is_admin_route(self.path, "POST"):
+                self._send(401, _auth_required_payload(), "application/json")
+            else:
+                self._send(401, {"error": "dashboard authorization required"}, "application/json")
             return
         if self.path.startswith("/api/v1/workers/"):
             self._worker_route(data)
@@ -5043,13 +5935,97 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             if _job["running"]:
                 release_work()
-                self._send(409, {"error": "Something is already running.", "job": dict(_job)}, "application/json")
+                self._send(
+                    409,
+                    {
+                        "error": "Something is already running.",
+                        "job": dict(_job),
+                        "request_id": _job.get("request_id"),
+                    },
+                    "application/json",
+                )
                 return
+        request_id = _request_id_from_body(data)
+        preview: dict | None = None
+        effective_mode: str | None = None
+        auto_distribute: bool | None = None
         try:
             if path == "/api/llama/load":
                 model, ctx, schedule_mode = llama_load_body(data)
+                if ctx < 64 or ctx > 131072:
+                    raise ValueError("Context must be between 64 and 131072.")
                 profile_name = llama_load_profile(data)
                 action = "llama_load"
+                with _lock:
+                    effective_mode = normalize_schedule_mode(
+                        schedule_mode
+                        if schedule_mode is not None
+                        else _cache.get("schedule_mode")
+                    )
+                    raw_auto = data.get("auto_distribute")
+                    auto_distribute = (
+                        _parse_bool_flag(
+                            raw_auto,
+                            bool(_cache.get("auto_distribute", True)),
+                        )
+                        if raw_auto is not None
+                        else bool(_cache.get("auto_distribute", True))
+                    )
+                preview = _preview_for_state(
+                    current_state(),
+                    model,
+                    mode=effective_mode,
+                    ctx=ctx,
+                    auto_distribute=auto_distribute,
+                )
+                if not preview.get("ok"):
+                    capacity = (
+                        preview.get("capacity")
+                        if isinstance(preview.get("capacity"), Mapping)
+                        else {}
+                    )
+                    error = (
+                        preview.get("error")
+                        or capacity.get("message")
+                        or "Deployment rejected by placement or memory admission."
+                    )
+                    capacity_message = str(capacity.get("message") or "").strip()
+                    if capacity_message and capacity_message not in error:
+                        error = f"{error} · {capacity_message}"
+                    release_work()
+                    self._send(
+                        422,
+                        {
+                            "ok": False,
+                            "error": error,
+                            "request_id": request_id,
+                            "capacity": capacity,
+                            "placement_preview": preview,
+                        },
+                        "application/json",
+                    )
+                    return
+                expected = data.get("expected_preview_fingerprint")
+                if expected is not None and not isinstance(expected, str):
+                    raise ValueError("expected_preview_fingerprint must be a string.")
+                expected = str(expected or "").strip()
+                if expected and expected != str(preview.get("fingerprint") or ""):
+                    release_work()
+                    self._send(
+                        409,
+                        {
+                            "ok": False,
+                            "error": "Placement preview is stale; review the refreshed plan and deploy again.",
+                            "preview_stale": True,
+                            "request_id": request_id,
+                            "expected_fingerprint": expected,
+                            "current_fingerprint": preview.get("fingerprint"),
+                            "capacity": preview.get("capacity"),
+                            "placement_preview": preview,
+                        },
+                        "application/json",
+                    )
+                    return
             else:
                 model, ctx, schedule_mode = "", 2048, None
                 profile_name = None
@@ -5057,6 +6033,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             release_work()
             self._send(400, {"error": str(exc)}, "application/json")
+            return
+        except Exception as exc:  # noqa: BLE001
+            release_work()
+            self._send(500, {"ok": False, "error": str(exc)}, "application/json")
             return
         with _lock:
             CANCEL_LOAD.clear()
@@ -5069,11 +6049,32 @@ class Handler(BaseHTTPRequestHandler):
                 stage=load_lifecycle.STAGE_QUEUED,
                 started_at=time.time(),
                 finished_at=None,
+                request_id=request_id,
                 cancel_requested=False,
                 cancelled=False,
                 hint=None,
                 failure=None,
             )
+            if action == "llama_load":
+                _cache["schedule_model"] = model
+                _cache["schedule_mode"] = effective_mode
+                _cache["schedule_ctx"] = ctx
+                _cache["auto_distribute"] = auto_distribute
+                if isinstance(preview, Mapping) and isinstance(preview.get("plan"), dict):
+                    _cache["schedule_plan"] = preview["plan"]
+                else:
+                    _cache["schedule_plan"] = None
+        _history_start(
+            request_id,
+            model=model or "unload",
+            mode=effective_mode,
+            ctx=ctx if action == "llama_load" else None,
+            fingerprint=(
+                preview.get("fingerprint")
+                if isinstance(preview, Mapping) and preview.get("fingerprint")
+                else None
+            ),
+        )
 
         def _run() -> None:
             try:
@@ -5083,12 +6084,22 @@ class Handler(BaseHTTPRequestHandler):
                     ctx,
                     schedule_mode=schedule_mode,
                     profile_name=profile_name,
+                    request_id=request_id,
                 )
             finally:
                 release_work()
 
         threading.Thread(target=_run, daemon=True).start()
-        self._send(202, {"ok": True, "message": "Started."}, "application/json")
+        self._send(
+            202,
+            {
+                "ok": True,
+                "message": "Started.",
+                "request_id": request_id,
+                "job": dict(_job),
+            },
+            "application/json",
+        )
 
     def _scan_tailnet(self) -> None:
         try:
@@ -5156,73 +6167,85 @@ class Handler(BaseHTTPRequestHandler):
         """Return the cached schedule preview from the latest state."""
         try:
             state = current_state()
+            preview = state.get("placement_preview")
+            if not isinstance(preview, Mapping) and state.get("schedule_model"):
+                preview = _preview_for_state(
+                    state,
+                    str(state.get("schedule_model") or ""),
+                    mode=str(state.get("schedule_mode") or "fastest"),
+                    ctx=int(state.get("schedule_ctx") or 2048),
+                    auto_distribute=bool(state.get("auto_distribute", True)),
+                )
+            self._send(
+                200,
+                _preview_compat_payload(preview, state),
+                "application/json",
+            )
         except Exception as exc:  # noqa: BLE001
             self._send(500, {"error": str(exc)}, "application/json")
-            return
-        plan = state.get("schedule_plan")
-        self._send(
-            200,
-            {
-                "ok": bool(isinstance(plan, dict) and plan.get("ok")),
-                "mode": state.get("schedule_mode") or "fastest",
-                "model": state.get("schedule_model") or "",
-                "plan": plan,
-                "excluded_devices": state.get("excluded_devices") or [],
-                "memory_total_free_bytes": state.get("memory_total_free_bytes"),
-                "memory_online_workers_bytes": state.get("memory_online_workers_bytes"),
-                "memory_available_for_model_bytes": state.get("memory_available_for_model_bytes"),
-                "layer_note": state.get("layer_note") or "",
-                "error": (plan or {}).get("error") if isinstance(plan, dict) else None,
-            },
-            "application/json",
-        )
 
     def _optimize_layers(self, data: dict) -> None:
         """Preview Adaptive Layer Scheduler placement without loading a model."""
         try:
             body = data if isinstance(data, dict) else {}
-            model = body.get("model")
-            if model is not None and not isinstance(model, str):
+            raw_model = body.get("model")
+            if raw_model is not None and not isinstance(raw_model, str):
                 self._send(400, {"error": "model must be a string."}, "application/json")
                 return
-            model_id = (model or "").strip() if isinstance(model, str) else ""
-            auto = body.get("auto_distribute")
             with _lock:
-                if body.get("mode") is not None:
-                    _cache["schedule_mode"] = normalize_schedule_mode(str(body.get("mode") or ""))
-                if model is not None:
-                    _cache["schedule_model"] = model_id
-                # Optimize always runs a preview; keep auto-distribute on unless explicitly off.
-                if isinstance(auto, bool):
-                    _cache["auto_distribute"] = auto
-                else:
-                    _cache["auto_distribute"] = True
-                mode = normalize_schedule_mode(_cache.get("schedule_mode"))
-                if not model_id:
-                    model_id = str(_cache.get("schedule_model") or "")
-
+                fallback_model = str(_cache.get("schedule_model") or "")
+                fallback_mode = str(_cache.get("schedule_mode") or "fastest")
+                fallback_ctx = int(_cache.get("schedule_ctx") or 2048)
+                fallback_auto = bool(_cache.get("auto_distribute", True))
+            model_id, mode, ctx, auto = _preview_request_params(
+                body,
+                fallback_model=fallback_model,
+                fallback_mode=fallback_mode,
+                fallback_ctx=fallback_ctx,
+                fallback_auto=fallback_auto,
+            )
+            if not model_id:
+                self._send(400, {"error": "Choose a model first."}, "application/json")
+                return
+            if ctx < 64 or ctx > 131072:
+                self._send(
+                    400,
+                    {"error": "Context must be between 64 and 131072."},
+                    "application/json",
+                )
+                return
+            with _lock:
+                _cache["schedule_mode"] = mode
+                _cache["schedule_model"] = model_id
+                _cache["schedule_ctx"] = ctx
+                _cache["auto_distribute"] = auto
+                _cache["schedule_plan"] = None
             refresh_rpc(force=True, scope="core")
             with _state_lock:
                 state = build_state(refresh_scope="core")
                 _cache["state"] = state
                 _cache["state_at"] = time.time()
-            plan = state.get("schedule_plan") if isinstance(state.get("schedule_plan"), dict) else {}
+                _cache["state_refresh_error"] = None
+            preview = state.get("placement_preview")
+            if not isinstance(preview, Mapping):
+                preview = _preview_for_state(
+                    state,
+                    model_id,
+                    mode=mode,
+                    ctx=ctx,
+                    auto_distribute=auto,
+                )
+            plan = preview.get("plan") if isinstance(preview, Mapping) else None
+            with _lock:
+                if isinstance(plan, dict):
+                    _cache["schedule_plan"] = plan
             self._send(
                 200,
-                {
-                    "ok": bool(plan.get("ok")),
-                    "mode": mode,
-                    "model": model_id,
-                    "plan": plan or None,
-                    "excluded_devices": state.get("excluded_devices") or [],
-                    "memory_total_free_bytes": state.get("memory_total_free_bytes"),
-                    "memory_online_workers_bytes": state.get("memory_online_workers_bytes"),
-                    "memory_available_for_model_bytes": state.get("memory_available_for_model_bytes"),
-                    "layer_note": state.get("layer_note") or "",
-                    "error": plan.get("error") or None,
-                },
+                _preview_compat_payload(preview, state),
                 "application/json",
             )
+        except ValueError as exc:
+            self._send(400, {"error": str(exc)}, "application/json")
         except Exception as exc:  # noqa: BLE001
             self._send(500, {"error": str(exc)}, "application/json")
 

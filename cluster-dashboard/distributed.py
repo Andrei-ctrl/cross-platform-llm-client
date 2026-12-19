@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,11 +15,12 @@ from dataclasses import dataclass
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping
 
 from envfile import env
 import launch_plan as _launch_plan
 from layer_split import schedule_layers
+import load_lifecycle as _load_lifecycle
 import memory_admission as _memory_admission
 from model_manager import ModelManager
 import placement_evidence as _placement_evidence
@@ -211,6 +213,7 @@ _rpc_used: str | None = None
 _schedule_mode: str | None = None
 _launch_membership: dict | None = None
 _admission_evidence: dict | None = None
+_canary_evidence: dict | None = None
 _persisted_pid: int | None = None
 _diag_session: DiagnosticsSessionAnnotation | None = None
 _refresh_rpc_cb: Callable[..., list[dict]] | None = None
@@ -330,6 +333,10 @@ class LastKnownGoodSnapshot:
     loaded: dict[str, Any]
     placement: dict[str, Any]
     actual_allocation: dict[str, Any]
+
+
+class LoadCancelled(RuntimeError):
+    """The operator cancelled an in-flight model load."""
 
 
 class LoadRecoveryError(RuntimeError):
@@ -590,6 +597,38 @@ def optional_rtt_device_map() -> dict[str, float] | None:
     return mapping if isinstance(mapping, dict) else None
 
 
+def _placement_failure(
+    mode: str,
+    error: str,
+    *,
+    n_layers: int = 0,
+    min_devices: int = 2,
+    weight_mib: float = 0.0,
+    kv_mib: float = 0.0,
+) -> dict[str, Any]:
+    """Structured fail-closed placement result (never invents a split)."""
+    return {
+        "ok": False,
+        "mode": mode,
+        "tensor_split": "",
+        "predicted_devices": [],
+        "devices": [],
+        "excluded": [],
+        "n_layers": int(n_layers),
+        "estimated_time_ms": None,
+        "rpc_overhead_ms": None,
+        "need_mib": 0.0,
+        "weight_mib": float(weight_mib),
+        "kv_mib": float(kv_mib),
+        "margin_mib": PLACEMENT_MARGIN_MIB,
+        "have_mib": 0.0,
+        "min_devices": int(min_devices),
+        "error": str(error or "Placement is unavailable."),
+        "predicted": True,
+        "available": False,
+    }
+
+
 def estimate_placement(
     rpc_devices: list[dict],
     model_mib: float,
@@ -608,6 +647,52 @@ def estimate_placement(
     """Predict layer placement via Adaptive Layer Scheduler (schedule_layers)."""
     schedule_mode = resolve_schedule_mode(mode)
     path = Path(model_path) if model_path else None
+    gguf_info = None
+    if path is not None and path.is_file():
+        # A readable GGUF is authoritative. Malformed/truncated metadata must
+        # fail closed rather than silently falling back to heuristics.
+        try:
+            import gguf_inspect as _gguf_inspect
+
+            gguf_info = _gguf_inspect.inspect_gguf(path)
+        except Exception as exc:  # noqa: BLE001 — fail closed on inspector errors
+            return _placement_failure(
+                schedule_mode,
+                f"GGUF model metadata is invalid or malformed: {path}: {exc}",
+                min_devices=min_devices,
+            )
+        if gguf_info is None:
+            return _placement_failure(
+                schedule_mode,
+                f"GGUF model metadata is invalid or malformed: {path}: inspector unavailable",
+                min_devices=min_devices,
+            )
+        if not gguf_info.ok:
+            return _placement_failure(
+                schedule_mode,
+                f"GGUF model metadata is invalid or malformed: {path}: "
+                f"{gguf_info.error or 'unknown error'}",
+                min_devices=min_devices,
+            )
+        if gguf_info.data_truncated:
+            return _placement_failure(
+                schedule_mode,
+                f"GGUF model metadata is invalid (truncated tensor payload): {path}",
+                min_devices=min_devices,
+            )
+        if int(gguf_info.n_layers) <= 0:
+            return _placement_failure(
+                schedule_mode,
+                f"GGUF model metadata is invalid: {path} declares no layers",
+                min_devices=min_devices,
+            )
+        if len(gguf_info.layer_bytes) != int(gguf_info.n_layers):
+            return _placement_failure(
+                schedule_mode,
+                f"GGUF model metadata is invalid: {path} layer byte table is inconsistent",
+                min_devices=min_devices,
+            )
+
     profile = load_model_profile(path)
 
     weight_mib = float(model_mib)
@@ -625,30 +710,22 @@ def estimate_placement(
 
     # Prefer exact GGUF tensor metadata over heuristics/profile stubs so
     # placement and admission agree on real layer count (including uneven
-    # MoE layers). Fall back to profile/heuristic for placeholder paths.
-    if path is not None and path.is_file():
-        try:
-            import gguf_inspect as _gguf_inspect
-            gguf_info = _gguf_inspect.inspect_gguf(path)
-        except Exception:  # noqa: BLE001
-            gguf_info = None
-        if gguf_info is not None and gguf_info.ok and gguf_info.n_layers > 0:
-            layers = int(gguf_info.n_layers)
-            if len(gguf_info.layer_bytes) == gguf_info.n_layers:
-                sizes = list(gguf_info.layer_sizes_mib)
-                # Match the admission controller's deterministic policy for
-                # non-layer tensors: embedding on the first slot, output and
-                # global norms on the last slot. This keeps the scheduler's
-                # layer budget reconciled with actual GGUF bytes.
-                if sizes:
-                    sizes[0] += gguf_info.embedding_bytes / (1024 * 1024)
-                    sizes[-1] += (
-                        gguf_info.output_bytes
-                        + gguf_info.norm_bytes
-                        + gguf_info.other_bytes
-                    ) / (1024 * 1024)
-                if weight_mib <= 0:
-                    weight_mib = gguf_info.total_bytes / (1024 * 1024)
+    # MoE layers) and exact tensor weight bytes (excluding file padding).
+    if gguf_info is not None:
+        layers = int(gguf_info.n_layers)
+        sizes = list(gguf_info.layer_sizes_mib)
+        # Match the admission controller's deterministic policy for
+        # non-layer tensors: embedding on the first slot, output and global
+        # norms on the last slot. This keeps the scheduler's layer budget
+        # reconciled with actual GGUF bytes.
+        if sizes:
+            sizes[0] += gguf_info.embedding_bytes / (1024 * 1024)
+            sizes[-1] += (
+                gguf_info.output_bytes
+                + gguf_info.norm_bytes
+                + gguf_info.other_bytes
+            ) / (1024 * 1024)
+        weight_mib = gguf_info.total_bytes / (1024 * 1024)
 
     if layers is None:
         layers = heuristic_n_layers(weight_mib)
@@ -729,6 +806,563 @@ def estimate_placement(
     if not result["ok"] and not result["error"]:
         result["error"] = "Model does not fit the cluster under the current schedule."
     return result
+
+
+def _metadata_number(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not (number == number) or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def inspect_model_metadata(
+    spec_or_path: str | Path,
+    meta: dict | None = None,
+) -> dict[str, Any]:
+    """Return JSON-safe model metadata, GGUF-inspected when readable.
+
+    Readable malformed/truncated GGUF files fail closed with
+    ``ok=False, available=False`` and an actionable error. Unknown values are
+    ``None`` rather than fabricated sizes.
+    """
+    provided_meta = dict(meta) if isinstance(meta, Mapping) else {}
+    raw_text = str(spec_or_path).strip() if spec_or_path is not None else ""
+    direct = (
+        spec_or_path
+        if isinstance(spec_or_path, Path)
+        else (Path(raw_text) if raw_text else None)
+    )
+    path: Path | None = None
+    resolved_meta: dict[str, Any] = {}
+    resolve_error: str | None = None
+    if direct is not None and raw_text and direct.is_file():
+        path = direct
+        try:
+            resolved_meta = dict(_meta_for_path(path) or {})
+        except Exception:  # noqa: BLE001 — metadata lookup must not raise
+            resolved_meta = {}
+        resolved_meta.update(provided_meta)
+    elif not raw_text:
+        resolve_error = "Choose a model first."
+        resolved_meta = dict(provided_meta)
+    else:
+        try:
+            path, resolved = resolve_model_path(raw_text)
+            resolved_meta = dict(resolved or {})
+        except Exception as exc:  # noqa: BLE001 — return structured error
+            resolve_error = str(exc) or f"Model {raw_text!r} was not found."
+            resolved_meta = dict(provided_meta)
+        else:
+            resolved_meta.update(provided_meta)
+
+    def _base(
+        *,
+        ok: bool,
+        available: bool,
+        error: str | None,
+        metadata_source: str | None,
+        path_value: str | None,
+        file_size_bytes: int | None,
+    ) -> dict[str, Any]:
+        filename = resolved_meta.get("filename") or (
+            Path(path_value).name if path_value else None
+        )
+        model_id = resolved_meta.get("id") or resolved_meta.get("model_id")
+        if model_id is None and filename:
+            model_id = Path(str(filename)).stem
+        name = resolved_meta.get("name") or (
+            Path(str(filename)).stem if filename else None
+        )
+        size_mib = (
+            float(file_size_bytes) / (1024.0 * 1024.0)
+            if file_size_bytes is not None
+            else None
+        )
+        return {
+            "ok": bool(ok),
+            "available": bool(available),
+            "error": error,
+            "metadata_source": metadata_source,
+            "model_id": str(model_id) if model_id is not None else None,
+            "name": str(name) if name is not None else None,
+            "filename": str(filename) if filename is not None else None,
+            "path": path_value,
+            "file_size_bytes": (
+                int(file_size_bytes) if file_size_bytes is not None else None
+            ),
+            "file_size_mib": size_mib,
+            "tensor_weight_bytes": None,
+            "tensor_weight_mib": None,
+            "architecture": None,
+            "quant": resolved_meta.get("quant"),
+            "n_layers": None,
+            "transformer_blocks": None,
+            "prediction_blocks": None,
+            "prediction_layers": None,
+            "context_length": None,
+            "moe": None,
+            "expert_count": None,
+            "block_count": None,
+            "approx_params": resolved_meta.get("approx_params"),
+        }
+
+    if path is None or not path.is_file():
+        hint_path = str(direct) if isinstance(direct, Path) and raw_text else None
+        return _base(
+            ok=False,
+            available=False,
+            error=resolve_error or f"Model file was not found: {raw_text!r}",
+            metadata_source=None,
+            path_value=hint_path,
+            file_size_bytes=None,
+        )
+
+    try:
+        actual_size = int(path.stat().st_size)
+    except OSError:
+        actual_size = None
+
+    try:
+        import gguf_inspect as _gguf_inspect
+
+        info = _gguf_inspect.inspect_gguf(path)
+    except Exception as exc:  # noqa: BLE001 — fail closed on inspector errors
+        result = _base(
+            ok=False,
+            available=False,
+            error=f"GGUF model metadata is invalid or malformed: {path}: {exc}",
+            metadata_source=None,
+            path_value=str(path),
+            file_size_bytes=actual_size,
+        )
+        return result
+
+    if info is None or not info.ok:
+        reason = info.error if info is not None else "inspector unavailable"
+        return _base(
+            ok=False,
+            available=False,
+            error=(
+                f"GGUF model metadata is invalid or malformed: {path}: "
+                f"{reason or 'unknown error'}"
+            ),
+            metadata_source=None,
+            path_value=str(path),
+            file_size_bytes=actual_size,
+        )
+
+    if info.data_truncated:
+        return _base(
+            ok=False,
+            available=False,
+            error=f"GGUF model metadata is invalid (truncated tensor payload): {path}",
+            metadata_source=None,
+            path_value=str(path),
+            file_size_bytes=actual_size,
+        )
+
+    if int(info.n_layers) <= 0:
+        return _base(
+            ok=False,
+            available=False,
+            error=f"GGUF model metadata is invalid: {path} declares no layers",
+            metadata_source=None,
+            path_value=str(path),
+            file_size_bytes=actual_size,
+        )
+
+    file_size_bytes = actual_size if actual_size is not None else int(info.file_size_bytes)
+    result = _base(
+        ok=True,
+        available=True,
+        error=None,
+        metadata_source="gguf",
+        path_value=str(path),
+        file_size_bytes=file_size_bytes,
+    )
+    tensor_bytes = int(info.total_bytes)
+    result.update(
+        {
+            "tensor_weight_bytes": tensor_bytes,
+            "tensor_weight_mib": float(tensor_bytes) / (1024.0 * 1024.0),
+            "architecture": info.architecture,
+            "quant": info.quant if info.quant is not None else resolved_meta.get("quant"),
+            "n_layers": int(info.n_layers),
+            "transformer_blocks": int(info.transformer_blocks),
+            "prediction_blocks": int(info.prediction_blocks),
+            "prediction_layers": [int(layer) for layer in info.prediction_layers],
+            "context_length": info.context_length,
+            "moe": info.moe,
+            "expert_count": info.expert_count,
+            "block_count": info.block_count,
+        }
+    )
+    return result
+
+
+def _fingerprint_device_rows(
+    devices: Iterable[Mapping[str, Any]] | None,
+    *,
+    phone_hosts: set[str] | None = None,
+    plan: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    plan_kind: dict[tuple[str, str], str] = {}
+    plan_usable: dict[tuple[str, str], Any] = {}
+    if isinstance(plan, Mapping):
+        for key in ("predicted_devices", "devices", "excluded"):
+            for row in plan.get(key) or []:
+                if not isinstance(row, Mapping):
+                    continue
+                endpoint = str(row.get("endpoint") or "")
+                rid = str(row.get("id") or "")
+                if row.get("kind") not in (None, ""):
+                    kind = str(row.get("kind"))
+                    plan_kind[(endpoint, rid)] = kind
+                    plan_kind.setdefault((endpoint, ""), kind)
+                if row.get("usable_mib") is not None:
+                    plan_usable[(endpoint, rid)] = row.get("usable_mib")
+                    plan_usable.setdefault((endpoint, ""), row.get("usable_mib"))
+    normalized: list[dict[str, Any]] = []
+    for row in devices or []:
+        if not isinstance(row, Mapping):
+            continue
+        endpoint = str(row.get("endpoint") or "")
+        rid = str(row.get("id") or "")
+        kind = row.get("kind")
+        if kind in (None, ""):
+            kind = plan_kind.get((endpoint, rid)) or plan_kind.get((endpoint, "")) or ""
+        total = _metadata_number(row.get("total_mib"))
+        free = _metadata_number(row.get("free_mib"))
+        if not kind and endpoint:
+            try:
+                from layer_split import classify as _classify
+
+                kind = _classify(endpoint, int(total or 0), 0, phone_hosts)[0]
+            except Exception:  # noqa: BLE001 — best-effort identity enrichment
+                kind = ""
+        usable = _metadata_number(row.get("usable_mib"))
+        if usable is None:
+            usable = _metadata_number(row.get("weight_budget_mib"))
+        if usable is None:
+            usable = _metadata_number(
+                plan_usable.get((endpoint, rid), plan_usable.get((endpoint, "")))
+            )
+        normalized.append(
+            {
+                "endpoint": endpoint,
+                "id": rid,
+                "kind": str(kind or ""),
+                "total_mib": total,
+                "free_mib": free,
+                "usable_mib": usable,
+            }
+        )
+    normalized.sort(key=lambda item: (item["endpoint"], item["id"]))
+    return normalized
+
+
+def placement_preview_fingerprint(
+    preview_or_model: Mapping[str, Any] | str | Path | None = None,
+    *,
+    model: Mapping[str, Any] | str | Path | None = None,
+    ctx: int | None = None,
+    mode: str | None = None,
+    auto_distribute: bool | None = None,
+    devices: Iterable[Mapping[str, Any]] | None = None,
+    rpc_devices: Iterable[Mapping[str, Any]] | None = None,
+    model_path: str | Path | None = None,
+    model_metadata: Mapping[str, Any] | None = None,
+    phone_hosts: set[str] | None = None,
+) -> str:
+    """Stable sha256 fingerprint of model, strategy/context and device memory."""
+    preview: Mapping[str, Any] | None = None
+    if isinstance(preview_or_model, Mapping):
+        if "model" in preview_or_model or (
+            "ctx" in preview_or_model
+            and "devices" in preview_or_model
+            and "plan" in preview_or_model
+        ):
+            preview = preview_or_model
+        elif model is None and model_metadata is None:
+            model = preview_or_model
+    elif preview_or_model is not None and model is None and model_metadata is None:
+        if model_path is None:
+            model = preview_or_model
+    if model_metadata is not None and model is None:
+        model = model_metadata
+    if model is None and model_path is not None:
+        model = model_path
+    if preview is not None:
+        if model is None:
+            model = preview.get("model")
+        if ctx is None:
+            ctx = preview.get("ctx")
+        if mode is None:
+            mode = preview.get("mode")
+        if auto_distribute is None:
+            auto_distribute = preview.get("auto_distribute")
+        if devices is None and rpc_devices is None:
+            devices = preview.get("devices") or []
+
+    if isinstance(model, Mapping):
+        model_info = dict(model)
+    elif model is not None:
+        model_info = inspect_model_metadata(model)
+    else:
+        model_info = {}
+
+    prediction_layers = model_info.get("prediction_layers")
+    if isinstance(prediction_layers, (list, tuple)):
+        prediction_layers = [int(layer) for layer in prediction_layers]
+    elif prediction_layers is None:
+        prediction_layers = []
+    model_payload: dict[str, Any] = {
+        "path": model_info.get("path"),
+        "model_id": model_info.get("model_id") or model_info.get("id"),
+        "filename": model_info.get("filename"),
+        "file_size_bytes": model_info.get(
+            "file_size_bytes", model_info.get("size_bytes")
+        ),
+        "file_size_mib": model_info.get("file_size_mib"),
+        "tensor_weight_bytes": model_info.get(
+            "tensor_weight_bytes", model_info.get("total_bytes")
+        ),
+        "tensor_weight_mib": model_info.get("tensor_weight_mib"),
+        "architecture": model_info.get("architecture"),
+        "quant": model_info.get("quant"),
+        "n_layers": model_info.get("n_layers"),
+        "transformer_blocks": model_info.get("transformer_blocks"),
+        "prediction_blocks": model_info.get("prediction_blocks"),
+        "prediction_layers": prediction_layers,
+        "context_length": model_info.get("context_length"),
+        "moe": model_info.get("moe"),
+        "expert_count": model_info.get("expert_count"),
+    }
+    model_path_value = model_payload.get("path")
+    if isinstance(model_path_value, str) and model_path_value:
+        try:
+            candidate = Path(model_path_value)
+            if candidate.is_file():
+                model_payload["mtime_ns"] = int(candidate.stat().st_mtime_ns)
+        except OSError:
+            pass
+
+    device_source = devices if devices is not None else rpc_devices
+    snapshot = _fingerprint_device_rows(device_source, phone_hosts=phone_hosts)
+    payload = {
+        "version": 1,
+        "model": model_payload,
+        "ctx": int(ctx) if ctx is not None else 2048,
+        "mode": resolve_schedule_mode(mode),
+        "auto_distribute": bool(True if auto_distribute is None else auto_distribute),
+        "devices": snapshot,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _preview_capacity(
+    plan: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    plan = plan if isinstance(plan, Mapping) else {}
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    weight_mib = _metadata_number(plan.get("weight_mib"))
+    if weight_mib is None:
+        weight_mib = _metadata_number(meta.get("tensor_weight_mib")) or 0.0
+    kv_mib = _metadata_number(plan.get("kv_mib")) or 0.0
+    margin_mib = _metadata_number(plan.get("margin_mib"))
+    if margin_mib is None:
+        margin_mib = float(PLACEMENT_MARGIN_MIB)
+    have_mib = _metadata_number(plan.get("have_mib")) or 0.0
+    need_mib = _metadata_number(plan.get("need_mib"))
+    if need_mib is None or need_mib <= 0:
+        need_mib = weight_mib + kv_mib + margin_mib
+    sufficient = bool(plan.get("ok"))
+    # ``have_mib`` comes from layer_split's weight budgets, which are already
+    # net of per-device KV/compute/RPC/safety reserves. A schedulable plan is
+    # therefore sufficient with zero deficit; comparing gross ``need_mib``
+    # against net ``have_mib`` would report a contradictory deficit.
+    deficit_mib = 0.0 if sufficient else max(0.0, need_mib - have_mib)
+    if sufficient:
+        headroom = max(0.0, have_mib - weight_mib)
+        message = (
+            f"Model fits: weights {weight_mib:.1f} MiB, {have_mib:.1f} MiB "
+            f"allocatable after reserves ({headroom:.1f} MiB headroom)."
+        )
+    elif deficit_mib > 0 and weight_mib > 0:
+        message = (
+            f"Insufficient capacity: need {need_mib:.1f} MiB "
+            f"(weights {weight_mib:.1f} MiB + KV {kv_mib:.1f} MiB) but only "
+            f"{have_mib:.1f} MiB is allocatable; free at least "
+            f"{deficit_mib:.1f} MiB of device memory, reduce context, "
+            "or choose a smaller quant."
+        )
+    else:
+        reason = str(plan.get("error") or "placement could not be scheduled")
+        message = f"Insufficient capacity: {reason}"
+    return {
+        "sufficient": sufficient,
+        "need_mib": need_mib,
+        "allocatable_mib": have_mib,
+        "have_mib": have_mib,
+        "deficit_mib": deficit_mib,
+        "message": message,
+        "weight_mib": weight_mib,
+        "kv_mib": kv_mib,
+        "margin_mib": margin_mib,
+    }
+
+
+def build_placement_preview(
+    model_spec_or_path: str | Path,
+    *,
+    rpc_devices: Iterable[Mapping[str, Any]],
+    online_endpoints: Iterable[str] | None = None,
+    phone_hosts: set[str] | None = None,
+    mode: str = "fastest",
+    ctx: int = 2048,
+    auto_distribute: bool = True,
+    approx_params: int | None = None,
+    min_devices: int | None = None,
+) -> dict[str, Any]:
+    """Preview placement using the exact estimate_placement/GGUF planner."""
+    computed_at = time.time()
+    schedule_mode = resolve_schedule_mode(mode)
+    auto_flag = bool(auto_distribute)
+    devices_input = [
+        dict(row) for row in (rpc_devices or []) if isinstance(row, Mapping)
+    ]
+    online_set = (
+        None
+        if online_endpoints is None
+        else {str(endpoint) for endpoint in online_endpoints if str(endpoint)}
+    )
+    phone_set = set(phone_hosts) if phone_hosts else None
+    metadata = inspect_model_metadata(model_spec_or_path)
+    warnings: list[str] = []
+
+    ctx_value = ctx
+    ctx_error: str | None = None
+    try:
+        parsed_ctx = int(ctx)
+    except (TypeError, ValueError):
+        parsed_ctx = 2048
+        ctx_error = "ctx must be a positive integer."
+    if ctx_error is None and parsed_ctx <= 0:
+        ctx_error = "ctx must be a positive integer."
+    if ctx_error is not None:
+        ctx_value = ctx
+    else:
+        ctx_value = parsed_ctx
+
+    online_devices, _offline_devices = partition_rpc_devices(
+        [dict(row) for row in devices_input], online_set
+    )
+
+    def _finish(
+        ok: bool,
+        available: bool,
+        error: str | None,
+        plan: dict[str, Any],
+    ) -> dict[str, Any]:
+        devices_top = list(
+            plan.get("predicted_devices") or plan.get("devices") or []
+        ) if isinstance(plan, Mapping) else []
+        excluded_top = list(plan.get("excluded") or []) if isinstance(plan, Mapping) else []
+        capacity = _preview_capacity(plan, metadata)
+        snapshot = _fingerprint_device_rows(
+            devices_input, phone_hosts=phone_set, plan=plan
+        )
+        fingerprint = placement_preview_fingerprint(
+            model=metadata,
+            ctx=ctx_value if isinstance(ctx_value, int) else 2048,
+            mode=schedule_mode,
+            auto_distribute=auto_flag,
+            devices=snapshot,
+        )
+        return {
+            "ok": bool(ok),
+            "available": bool(available),
+            "error": error,
+            "warnings": list(warnings),
+            "model": metadata,
+            "ctx": ctx_value,
+            "mode": schedule_mode,
+            "auto_distribute": auto_flag,
+            "plan": plan,
+            "devices": devices_top,
+            "excluded": excluded_top,
+            "capacity": capacity,
+            "fingerprint": fingerprint,
+            "computed_at": computed_at,
+        }
+
+    if not metadata.get("ok"):
+        error = str(metadata.get("error") or "Model metadata is unavailable.")
+        plan = _placement_failure(
+            schedule_mode,
+            error,
+            min_devices=2 if min_devices is None else max(1, int(min_devices)),
+        )
+        return _finish(False, False, error, plan)
+
+    if ctx_error is not None:
+        plan = _placement_failure(
+            schedule_mode,
+            ctx_error,
+            n_layers=int(metadata.get("n_layers") or 0),
+            min_devices=2 if min_devices is None else max(1, int(min_devices)),
+            weight_mib=float(metadata.get("tensor_weight_mib") or 0.0),
+        )
+        return _finish(False, False, ctx_error, plan)
+
+    effective_approx = (
+        approx_params
+        if approx_params is not None
+        else metadata.get("approx_params")
+    )
+
+    if not online_devices:
+        error = "No online RPC devices are available for placement."
+        plan = _placement_failure(
+            schedule_mode,
+            error,
+            n_layers=int(metadata.get("n_layers") or 0),
+            min_devices=1 if min_devices is None else max(1, int(min_devices)),
+            weight_mib=float(metadata.get("tensor_weight_mib") or 0.0),
+            kv_mib=estimate_kv_mib(parsed_ctx, effective_approx),
+        )
+        return _finish(False, False, error, plan)
+
+    if min_devices is None:
+        desired_min = 1 if len(online_devices) < 2 else 2
+    else:
+        desired_min = max(1, int(min_devices))
+
+    plan = estimate_placement(
+        [dict(row) for row in devices_input],
+        float(metadata.get("tensor_weight_mib") or 0.0),
+        parsed_ctx,
+        effective_approx,
+        phone_set,
+        mode=schedule_mode,
+        online_endpoints=online_set,
+        model_path=metadata.get("path"),
+        min_devices=desired_min,
+    )
+    if plan.get("ok"):
+        return _finish(True, True, None, plan)
+    error = str(
+        plan.get("error")
+        or "Model does not fit the cluster under the current schedule."
+    )
+    return _finish(False, True, error, plan)
 
 
 def _server_binary() -> Path:
@@ -1641,11 +2275,16 @@ def _log_reader(stream) -> None:
             pass
 
 
-def _poll_health(timeout: float) -> bool:
+def _poll_health(
+    timeout: float,
+    cancel_check: Callable[[], bool] | None = None,
+) -> bool:
     global _ready
     deadline = time.monotonic() + timeout
     url = f"{llama_base_url()}/health"
     while time.monotonic() < deadline:
+        if cancel_check is not None and cancel_check():
+            return False
         with _lock:
             if _ready:
                 return True
@@ -1675,9 +2314,10 @@ def server_healthy() -> bool:
 
 def reset_deployment_for_tests() -> None:
     global _inference_active, _last_exit_noted, _joint_list_devices_cb
-    global _admission_evidence
+    global _admission_evidence, _canary_evidence
     with _lock:
         _admission_evidence = None
+        _canary_evidence = None
     with _deployment_lock:
         _deployment.clear()
         _deployment.update(
@@ -2165,6 +2805,7 @@ def _cleanup_incomplete_process() -> None:
 def unload() -> str:
     global _proc, _log_thread, _ready, _error, _loaded, _placement
     global _tensor_split, _rpc_used, _actual_allocation, _schedule_mode, _launch_membership
+    global _canary_evidence
     with _lock:
         proc = _proc
         _proc = None
@@ -2178,6 +2819,7 @@ def unload() -> str:
             _rpc_used = None
             _schedule_mode = None
             _launch_membership = None
+            _canary_evidence = None
             _error = None
         return "llama-server is not running."
     exit_code: int | None = None
@@ -2202,6 +2844,7 @@ def unload() -> str:
         _rpc_used = None
         _schedule_mode = None
         _launch_membership = None
+        _canary_evidence = None
         _error = None
         _log_lines.clear()
         _allocation_lines.clear()
@@ -2723,6 +3366,9 @@ def load_model(
     load_failure_observer: (
         Callable[[list[str]], LoadFailureObservation | None] | None
     ) = None,
+    stage_observer: Callable[[str, str | None], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    canary_runner: Callable[..., Mapping[str, Any]] | None = None,
 ) -> str:
     """Load a GGUF on llama-server with Adaptive Layer Scheduler placement.
 
@@ -2737,8 +3383,32 @@ def load_model(
     retries = LOAD_RETRIES if max_retries is None else max(0, int(max_retries))
     last_known_good = _capture_last_known_good()
     global _refresh_rpc_cb, _joint_list_devices_cb, _error, _actual_allocation
+    global _canary_evidence
     _refresh_rpc_cb = refresh_rpc
     _joint_list_devices_cb = joint_list_devices
+    with _lock:
+        _canary_evidence = None
+
+    def _emit_stage(stage: str, message: str | None = None) -> None:
+        if stage_observer is None:
+            return
+        try:
+            stage_observer(stage, message)
+        except Exception:  # noqa: BLE001 - observers must never break a load
+            pass
+
+    def _is_cancelled() -> bool:
+        return bool(cancel_check is not None and cancel_check())
+
+    def _raise_if_cancelled() -> None:
+        if _is_cancelled():
+            raise LoadCancelled("Load cancelled by operator.")
+
+    _emit_stage(
+        _load_lifecycle.STAGE_VALIDATING_MODEL,
+        "Validating model path and GGUF metadata…",
+    )
+    _raise_if_cancelled()
 
     def _record_failed_admission(exc: _memory_admission.AdmissionError) -> None:
         global _error
@@ -2775,6 +3445,11 @@ def load_model(
         _record_admission_evidence(admission)
 
     # Validate the candidate before touching a healthy server.
+    _emit_stage(
+        _load_lifecycle.STAGE_PLANNING_ALLOCATION,
+        "Planning layer allocation and validating memory admission…",
+    )
+    _raise_if_cancelled()
     try:
         plan = prepare_launch_plan(
             path,
@@ -2803,6 +3478,11 @@ def load_model(
             raise recovery_error from exc
         raise
     _admit_plan(plan)
+    _emit_stage(
+        _load_lifecycle.STAGE_CONNECTING_WORKERS,
+        "Connecting RPC workers with the validated launch plan…",
+    )
+    _raise_if_cancelled()
 
     with _lock:
         running = _proc is not None and _proc.poll() is None
@@ -2855,6 +3535,11 @@ def load_model(
         # still records every device returned by the joint probe, while the
         # tensor split and --device list must have matching cardinality.
         devices = list(placement.get("predicted_devices") or plan["devices"])
+        _emit_stage(
+            _load_lifecycle.STAGE_CONNECTING_WORKERS,
+            "Connecting RPC workers and launching llama-server…",
+        )
+        _raise_if_cancelled()
         try:
             _start_server_process(
                 path,
@@ -2876,12 +3561,28 @@ def load_model(
             last_error = str(exc)
             _cleanup_incomplete_process()
             continue
+        _emit_stage(
+            _load_lifecycle.STAGE_ALLOCATING_BUFFERS,
+            "Allocating RPC buffers and transferring model weights…",
+        )
 
         # Give logs a moment; health poll also watches readiness regex.
         per_attempt_timeout = (
             wait_timeout if retries == 0 else min(wait_timeout, max(30.0, wait_timeout / (retries + 1)))
         )
-        if _poll_health(per_attempt_timeout):
+        if _poll_health(per_attempt_timeout, cancel_check):
+            _emit_stage(
+                _load_lifecycle.STAGE_TRANSFERRING_WEIGHTS,
+                "Model weights loaded; initializing inference context…",
+            )
+            _emit_stage(
+                _load_lifecycle.STAGE_INITIALIZING_CONTEXT,
+                "Initializing runtime context…",
+            )
+            _emit_stage(
+                _load_lifecycle.STAGE_VERIFYING_PLACEMENT,
+                "Verifying runtime placement evidence…",
+            )
             _reset_deployment_healthy()
             refresh_actual_allocation()
             # runtime_process_allocation() takes _lock internally, so it must
@@ -2924,6 +3625,50 @@ def load_model(
             verification_for_qualification = placement_verification(
                 actual_for_qualification, match_for_qualification
             )
+            if canary_runner is not None:
+                _emit_stage(
+                    _load_lifecycle.STAGE_RUNNING_CANARY,
+                    "Running a short generation canary before declaring readiness…",
+                )
+                _raise_if_cancelled()
+                canary_model = str(
+                    (_loaded or {}).get("name")
+                    or meta.get("name")
+                    or meta.get("id")
+                    or path.name
+                )
+                canary_timeout = min(60.0, max(15.0, float(wait_timeout) / 4.0))
+                try:
+                    canary_result = canary_runner(
+                        llama_base_url(),
+                        canary_model,
+                        timeout=canary_timeout,
+                    )
+                except Exception as exc:  # noqa: BLE001 - canary failure is structured
+                    canary_result = {
+                        "ok": False,
+                        "model": canary_model,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                canary_map = (
+                    dict(canary_result)
+                    if isinstance(canary_result, Mapping)
+                    else {"ok": bool(canary_result)}
+                )
+                canary_map.setdefault("model", canary_model)
+                with _lock:
+                    _canary_evidence = dict(canary_map)
+                if not canary_map.get("ok"):
+                    last_error = "Inference canary failed: " + str(
+                        canary_map.get("error") or "no completion was returned"
+                    )
+                    with _lock:
+                        _error = last_error
+                    _cleanup_incomplete_process()
+                    if attempt < retries:
+                        time.sleep(0.5)
+                        continue
+                    break
             if (
                 actual_for_qualification is not None
                 and match_for_qualification is True
@@ -2946,11 +3691,15 @@ def load_model(
                     )
                 except Exception:  # noqa: BLE001 — never fail load on telemetry
                     pass
+            _emit_stage(_load_lifecycle.STAGE_READY, "Model is ready.")
             return (
                 f"{meta.get('name') or path.name} is served at {llama_base_url()} "
                 f"(RPC layer split, mode={mode}, profile={membership.get('profile')})."
             )
 
+        if _is_cancelled():
+            _cleanup_incomplete_process()
+            raise LoadCancelled("Load cancelled by operator.")
         tail = log_tail(12)
         with _lock:
             code = _proc.poll() if _proc else None
@@ -2999,6 +3748,7 @@ def status_dict() -> dict:
         schedule_mode = _schedule_mode
         error = _error
         admission = dict(_admission_evidence) if _admission_evidence else None
+        canary = dict(_canary_evidence) if _canary_evidence else None
         log_tail = list(_log_lines[-24:])
         allocation_log = list(_allocation_lines[-24:])
         download = _model_manager.status()
@@ -3111,6 +3861,7 @@ def status_dict() -> dict:
         "placement_match": match,
         "placement_verification": verification,
         "admission": admission,
+        "canary": canary,
         "error": error,
         "log_tail": log_tail,
         "allocation_log": allocation_log,

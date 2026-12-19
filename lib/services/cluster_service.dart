@@ -63,6 +63,57 @@ String? normalizeClusterDashboardUrl(String? raw) {
   return text.replaceFirst(RegExp(r'/+$'), '');
 }
 
+/// Parses a llama.cpp RPC protocol label ("rpc7", "7", "7.0.0") into
+/// `[major, minor, patch]`, or null when it is missing/unparseable.
+List<int>? parseClusterRpcProtocol(String? raw) {
+  var text = (raw ?? '').trim().toLowerCase();
+  if (text.startsWith('rpc')) text = text.substring(3).trim();
+  if (text.startsWith('v')) text = text.substring(1).trim();
+  if (text.isEmpty) return null;
+  final parts = text.split('.');
+  if (parts.length > 3) return null;
+  final numbers = <int>[];
+  for (final part in parts) {
+    final value = int.tryParse(part);
+    if (value == null || value < 0) return null;
+    numbers.add(value);
+  }
+  while (numbers.length < 3) {
+    numbers.add(0);
+  }
+  return numbers;
+}
+
+/// Canonical `major.minor.patch` llama.cpp RPC protocol version.
+String? normalizeClusterRpcProtocol(String? raw) {
+  final parsed = parseClusterRpcProtocol(raw);
+  if (parsed == null) return null;
+  return '${parsed[0]}.${parsed[1]}.${parsed[2]}';
+}
+
+/// Mirrors ggml-rpc's HELLO compatibility check: the coordinator is the
+/// client, so the worker (server) major must match and its minor must not be
+/// newer than the coordinator's minor. Unparseable versions fail closed.
+bool clusterRpcProtocolCompatible(
+  String? workerProtocol,
+  String? expectedProtocol,
+) {
+  final worker = parseClusterRpcProtocol(workerProtocol);
+  final expected = parseClusterRpcProtocol(expectedProtocol);
+  if (worker == null || expected == null) return false;
+  return worker[0] == expected[0] && worker[1] <= expected[1];
+}
+
+/// Actionable mismatch text used by telemetry logs and qualification reports.
+String clusterRpcProtocolMismatchMessage({
+  required String workerProtocol,
+  required String expectedProtocol,
+}) =>
+    'RPC protocol mismatch: mobile worker speaks $workerProtocol, coordinator '
+    'expects $expectedProtocol. Rebuild/package the Android/iOS worker runtime '
+    'with llama.cpp b13501 (RPC $expectedProtocol), then requalify on hardware; '
+    'keep this phone candidate-only (target=false) until then.';
+
 /// Parses Android/Linux `/proc/meminfo` `MemTotal` (KiB) into MiB.
 /// Returns null when the value is absent or unreadable; never invents memory.
 int? parseClusterMemTotalMb(String meminfo) {
@@ -123,23 +174,52 @@ Map<String, dynamic> buildClusterRegisterPayload({
   required String name,
   required String endpoint,
   String? token,
+  String? workerProtocol,
+  String? expectedProtocol,
 }) {
   final trimmedName = name.trim();
+  final rawWorkerProtocol = (workerProtocol ?? '').trim().isEmpty
+      ? AppConstants.clusterPackagedWorkerRpcProtocol
+      : workerProtocol!.trim();
+  final actualProtocol =
+      normalizeClusterRpcProtocol(rawWorkerProtocol) ?? rawWorkerProtocol;
+  final rawExpectedProtocol = (expectedProtocol ?? '').trim().isEmpty
+      ? AppConstants.clusterExpectedRpcProtocol
+      : expectedProtocol!.trim();
+  final requiredProtocol =
+      normalizeClusterRpcProtocol(rawExpectedProtocol) ?? rawExpectedProtocol;
+  final compatible =
+      clusterRpcProtocolCompatible(actualProtocol, requiredProtocol);
   final payload = <String, dynamic>{
     'device_id': deviceId,
     'platform': platform,
     'name': trimmedName.isEmpty ? deviceId : trimmedName,
     'endpoints': <String, dynamic>{'lan': endpoint},
     'rpc_endpoint': endpoint,
+    'rpc_protocol': actualProtocol,
+    'worker_protocol_version': actualProtocol,
+    'expected_rpc_protocol': requiredProtocol,
+    'target_deployable': compatible,
     'capabilities': <String, dynamic>{
-      'rpc': true,
-      // Phones remain telemetry candidates; do not opt into inference target
-      // placement through this registry client.
+      // Do not claim generic RPC/target capability from endpoint reachability:
+      // `rpc` reflects actual wire-protocol compatibility, and target stays
+      // opt-in false while phones are candidates pending rebuild/qualification.
+      'rpc': compatible,
+      'rpc_compatible': compatible,
+      'rpc_protocol': actualProtocol,
+      'worker_protocol_version': actualProtocol,
+      'expected_rpc_protocol': requiredProtocol,
+      'protocol_match': compatible,
       'target': false,
+      'target_deployable': compatible,
+      'qualified': false,
       'draft': false,
       'mobile': true,
       'platform': platform,
       'agent_version': '1',
+      'qualification_state': compatible
+          ? 'protocol_match_pending_hardware_qualification'
+          : 'protocol_mismatch_requires_runtime_rebuild',
     },
   };
   final trimmedToken = token?.trim() ?? '';
@@ -586,6 +666,7 @@ class ClusterService extends GetxService {
           name: deviceName,
           endpoint: endpoint,
           token: _telemetryToken,
+          workerProtocol: status.rpcProtocol,
         );
         final issued = await client.register(payload);
         if (generation != _telemetryGeneration) return;
@@ -606,7 +687,24 @@ class ClusterService extends GetxService {
         }
         _telemetryRegistered = true;
         _lastTelemetryError = null;
-        _logTelemetryInfo('Phone cluster telemetry registered with dashboard');
+        final reportedProtocol = normalizeClusterRpcProtocol(
+                status.rpcProtocol.isEmpty
+                    ? AppConstants.clusterPackagedWorkerRpcProtocol
+                    : status.rpcProtocol) ??
+            AppConstants.clusterPackagedWorkerRpcProtocol;
+        final protocolCompatible = clusterRpcProtocolCompatible(
+          reportedProtocol,
+          AppConstants.clusterExpectedRpcProtocol,
+        );
+        _logTelemetryInfo(
+          protocolCompatible
+              ? 'Phone cluster telemetry registered with dashboard '
+                  '(RPC $reportedProtocol)'
+              : clusterRpcProtocolMismatchMessage(
+                  workerProtocol: reportedProtocol,
+                  expectedProtocol: AppConstants.clusterExpectedRpcProtocol,
+                ),
+        );
       }
       final token = _telemetryToken;
       if (token == null || token.isEmpty) return;
