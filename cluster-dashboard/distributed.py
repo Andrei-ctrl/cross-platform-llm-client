@@ -1052,16 +1052,26 @@ def _fingerprint_device_rows(
             usable = _metadata_number(
                 plan_usable.get((endpoint, rid), plan_usable.get((endpoint, "")))
             )
-        normalized.append(
-            {
-                "endpoint": endpoint,
-                "id": rid,
-                "kind": str(kind or ""),
-                "total_mib": total,
-                "free_mib": free,
-                "usable_mib": usable,
-            }
-        )
+        # Volatile RPC free-memory jitter (a few tens of MiB) must not make
+        # an otherwise identical placement preview look stale. Bucket memory
+        # to 1 GiB; plan layer ranges/splits are included exactly below, so a
+        # real placement change still invalidates the fingerprint.
+        def _bucket(value: Any) -> int | None:
+            number = _metadata_number(value)
+            return None if number is None else int(round(float(number) / 1024.0))
+
+        entry: dict[str, Any] = {
+            "endpoint": endpoint,
+            "id": rid,
+            "kind": str(kind or ""),
+            "total_mib": total,
+            "free_mib_bucket": _bucket(free),
+            "usable_mib_bucket": _bucket(usable),
+        }
+        for extra_key in ("layers", "split", "layer_range"):
+            if row.get(extra_key) is not None:
+                entry[extra_key] = row.get(extra_key)
+        normalized.append(entry)
     normalized.sort(key=lambda item: (item["endpoint"], item["id"]))
     return normalized
 
@@ -1276,15 +1286,13 @@ def build_placement_preview(
         ) if isinstance(plan, Mapping) else []
         excluded_top = list(plan.get("excluded") or []) if isinstance(plan, Mapping) else []
         capacity = _preview_capacity(plan, metadata)
-        snapshot = _fingerprint_device_rows(
-            devices_input, phone_hosts=phone_set, plan=plan
-        )
         fingerprint = placement_preview_fingerprint(
             model=metadata,
             ctx=ctx_value if isinstance(ctx_value, int) else 2048,
             mode=schedule_mode,
             auto_distribute=auto_flag,
-            devices=snapshot,
+            devices=devices_top,
+            phone_hosts=phone_set,
         )
         return {
             "ok": bool(ok),

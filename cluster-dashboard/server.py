@@ -3913,6 +3913,23 @@ def build_state(*, refresh_scope: str = "all") -> dict:
         for endpoint_norm in item.get("_reconcile_active_endpoints") or []:
             names_by_endpoint.setdefault(endpoint_norm, str(item.get("name") or endpoint_norm))
     _ensure_active_worker_membership(active_ctx, names_by_endpoint)
+    if not active_ctx.get("active") and not llama.get("running"):
+        # A stopped/unloaded coordinator has no active inference members.
+        # Demote stale ladder entries so the UI does not show a serving worker
+        # while no model is running.
+        for existing in worker_states.snapshot():
+            ep = str(existing.get("endpoint") or "")
+            if not ep:
+                continue
+            if existing.get("inference_member") or existing.get("serving"):
+                try:
+                    worker_states.standby(
+                        ep,
+                        name=existing.get("name"),
+                        detail="standby: no active verified placement",
+                    )
+                except (ValueError, RuntimeError):
+                    continue
 
     online_endpoints = _online_worker_endpoints(machines, rpc)
     if active_ctx.get("active"):
@@ -4099,8 +4116,8 @@ def build_state(*, refresh_scope: str = "all") -> dict:
             device_state_name = "candidate"
         elif item.get("online") and item.get("mobile") and not item.get("serving"):
             device_state_name = "candidate"
-        elif item.get("online") and item.get("worker") == "up" and not item.get("serving"):
-            device_state_name = "standby"
+        elif item.get("online") and item.get("worker") == "up":
+            device_state_name = "serving" if item.get("serving") and llama.get("running") else "standby"
         else:
             device_state_name = "offline"
         item["standby"] = device_state_name == "standby"
@@ -4832,9 +4849,14 @@ def run_job(
 ) -> None:
     _invalidate_state_cache()
     now = time.time()
+    initial_stage = (
+        load_lifecycle.STAGE_INITIALIZING_CONTEXT
+        if action == "llama_unload"
+        else load_lifecycle.STAGE_VALIDATING_MODEL
+    )
     with _lock:
         _job.update(
-            stage=load_lifecycle.STAGE_VALIDATING_MODEL,
+            stage=initial_stage,
             started_at=_job.get("started_at") or now,
             finished_at=None,
             updated_at=now,
@@ -4846,8 +4868,12 @@ def run_job(
         )
         active_request_id = _job.get("request_id")
     _update_job_stage(
-        load_lifecycle.STAGE_VALIDATING_MODEL,
-        "Validating model path and GGUF metadata…",
+        initial_stage,
+        (
+            "Unloading coordinator model…"
+            if action == "llama_unload"
+            else "Validating model path and GGUF metadata…"
+        ),
     )
     resolved_placement_verification = None
     try:
@@ -5005,6 +5031,14 @@ def run_job(
                 message=message,
                 placement_verification=resolved_placement_verification,
             )
+        elif action == "llama_unload":
+            _history_update(
+                active_request_id,
+                stage=load_lifecycle.STAGE_READY,
+                status="completed",
+                message=message,
+            )
+            _history_finish(active_request_id, "completed", message=message)
         _invalidate_state_cache()
         _schedule_post_job_refresh()
     except (JobCancelled, LoadCancelled):
@@ -6606,6 +6640,10 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     validate_bind_configuration(HOST, AUTH_TOKEN)
     validate_tls_configuration(HOST, TLS_CERT, TLS_KEY)
+    try:
+        DEPLOYMENT_HISTORY.mark_interrupted()
+    except Exception:  # noqa: BLE001 - history cleanup must not block startup
+        pass
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     scheme = "http"
     if TLS_CERT and TLS_KEY:

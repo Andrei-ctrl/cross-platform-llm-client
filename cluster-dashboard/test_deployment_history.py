@@ -280,6 +280,25 @@ class DeploymentHistoryTests(unittest.TestCase):
         with self.assertRaises(Exception):
             history.start("req-1", model="m")
 
+    def test_mark_interrupted_fails_only_queued_or_running_records(self):
+        self.history.start("req-queued", model="a")
+        self.history.start("req-running", model="b")
+        self.history.update("req-running", status="running", stage="PLANNING_ALLOCATION")
+        self.history.start("req-done", model="c")
+        self.history.finish("req-done", "completed", message="ready")
+
+        changed = self.history.mark_interrupted(now=1234.0)
+
+        self.assertEqual(changed, 2)
+        self.assertEqual(self.history.get("req-queued")["status"], "failed")
+        self.assertEqual(self.history.get("req-queued")["stage"], "FAILED")
+        self.assertIn("restarted", self.history.get("req-queued")["error"])
+        self.assertIsNotNone(self.history.get("req-queued")["finished_at"])
+        self.assertEqual(self.history.get("req-running")["status"], "failed")
+        self.assertEqual(self.history.get("req-running")["stage"], "FAILED")
+        self.assertEqual(self.history.get("req-done")["status"], "completed")
+        self.assertEqual(self.history.mark_interrupted(now=1235.0), 0)
+
     def test_env_default_path_is_resolved_without_creating_data(self):
         env_path = self.tmp / "env-history" / "deployments.sqlite3"
         with mock.patch.dict(os.environ, {"DEPLOYMENT_HISTORY_PATH": str(env_path)}):

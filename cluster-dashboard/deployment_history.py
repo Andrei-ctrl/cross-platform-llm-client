@@ -641,6 +641,47 @@ class DeploymentHistory:
         return self.update(rid, **fields)
 
     # ------------------------------------------------------------------ reads
+    def mark_interrupted(
+        self,
+        *,
+        message: str = "Coordinator restarted before deployment finished.",
+        now: float | None = None,
+    ) -> int:
+        """Mark queued/running records failed after a coordinator restart."""
+        at_iso = _now_iso() if now is None else _coerce_timestamp(now)
+        with self._lock:
+            self._ensure_initialized_locked()
+            conn = self._connect()
+            try:
+                with conn:
+                    rows = conn.execute(
+                        "SELECT request_id FROM deployments "
+                        "WHERE status IN ('queued', 'running')"
+                    ).fetchall()
+                    changed = len(rows)
+                    if changed:
+                        conn.execute(
+                            "UPDATE deployments SET status = 'failed', stage = 'FAILED', "
+                            "error = COALESCE(NULLIF(error, ''), ?), "
+                            "hint = COALESCE(NULLIF(hint, ''), ?), "
+                            "finished_at = COALESCE(finished_at, ?), updated_at = ? "
+                            "WHERE status IN ('queued', 'running')",
+                            (
+                                str(message),
+                                "Check coordinator logs and retry the deployment.",
+                                at_iso,
+                                at_iso,
+                            ),
+                        )
+                    return changed
+            except Exception:
+                self._conn = None
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+
     def get(self, request_id: str) -> dict[str, Any] | None:
         """Return one record, or None when absent/unreadable (never raises)."""
         try:

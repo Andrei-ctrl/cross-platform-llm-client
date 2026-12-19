@@ -574,6 +574,18 @@ class DeploymentApiTests(unittest.TestCase):
         self.assertEqual(server._cache["schedule_ctx"], 4096)
         self.assertFalse(server._cache["auto_distribute"])
 
+    def test_unload_job_finishes_deployment_history(self):
+        server._history_start("unload-req-1", model="unload")
+        with mock.patch.object(server, "unload_llama", return_value="llama-server stopped.") as unload:
+            server.run_job("llama_unload", request_id="unload-req-1")
+        unload.assert_called_once()
+        history = server.DEPLOYMENT_HISTORY.recent(5)
+        record = next(item for item in history if item["request_id"] == "unload-req-1")
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["stage"], "READY")
+        self.assertIn("stopped", record["message"])
+        self.assertIsNotNone(record["finished_at"])
+
     def test_deployment_history_endpoint_and_state_expose_history(self):
         server.DEPLOYMENT_HISTORY.start("req-1", model="fixture", mode="fastest", ctx=2048)
         server.DEPLOYMENT_HISTORY.finish("req-1", "completed", message="ready")
