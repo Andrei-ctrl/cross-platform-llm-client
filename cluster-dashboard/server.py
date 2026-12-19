@@ -339,7 +339,10 @@ _job = {
     "failure": None,
 }
 CANCEL_LOAD = threading.Event()
-ALLOW_TRUSTED_LAN_ADMIN = env("COMPUTE_KOMBINAT_ALLOW_TRUSTED_LAN_ADMIN", "").strip().lower() in {
+# Local LAN workstations are trusted local operators by default so local
+# models can be selected, deployed and chatted with without an access token.
+# Set COMPUTE_KOMBINAT_ALLOW_TRUSTED_LAN_ADMIN=0 to restore token-gated admin.
+ALLOW_TRUSTED_LAN_ADMIN = env("COMPUTE_KOMBINAT_ALLOW_TRUSTED_LAN_ADMIN", "1").strip().lower() in {
     "1",
     "true",
     "yes",

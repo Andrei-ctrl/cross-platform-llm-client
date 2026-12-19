@@ -165,6 +165,7 @@ class SecuritySessionApiTests(unittest.TestCase):
             mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
             mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
             mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+            mock.patch.object(server, "ALLOW_TRUSTED_LAN_ADMIN", False),
         ):
             server.Handler.do_POST(fake)
         code, payload, _ctype, _headers = fake.responses[0]
@@ -174,6 +175,35 @@ class SecuritySessionApiTests(unittest.TestCase):
         self.assertTrue(payload["auth_required"])
         self.assertEqual(payload["login_url"], "/login")
         self.assertFalse(payload["ok"])
+
+    def test_trusted_lan_local_model_control_is_token_free_by_default(self):
+        fake = object.__new__(server.Handler)
+        fake.path = "/api/llama/load"
+        fake.headers = {
+            "Content-Length": "2",
+            "Origin": "https://192.168.1.14:8787",
+            "Host": "192.168.1.14:8787",
+        }
+        fake.client_address = ("192.168.1.42", 1234)
+        fake.rfile = io.BytesIO(b"{}")
+        fake.responses = []
+        fake._send = lambda code, payload, content_type, extra_headers=None: fake.responses.append(
+            (code, payload, content_type, extra_headers)
+        )
+        with (
+            mock.patch.object(server, "HOST", "0.0.0.0"),
+            mock.patch.object(server, "AUTH_TOKEN", "secret"),
+            mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
+            mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
+            mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+            mock.patch.object(server, "ALLOW_TRUSTED_LAN_ADMIN", True),
+        ):
+            server.Handler.do_POST(fake)
+        code, payload, _ctype, _headers = fake.responses[0]
+        # Reached model validation (not authorization rejection).
+        self.assertEqual(code, 400)
+        self.assertIn("Choose a model", payload["error"])
+        self.assertNotIn("admin_required", payload)
 
     def test_session_remember_sets_max_age_and_uses_longer_ttl(self):
         body = b'{"token":"secret","remember":true}'
@@ -214,6 +244,7 @@ class SecuritySessionApiTests(unittest.TestCase):
             mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
             mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
             mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+            mock.patch.object(server, "ALLOW_TRUSTED_LAN_ADMIN", False),
         ):
             server.Handler.do_GET(viewer)
             server.Handler.do_GET(admin)
@@ -235,6 +266,7 @@ class SecuritySessionApiTests(unittest.TestCase):
             mock.patch.object(server, "TRUSTED_NETWORKS", "192.168.1.0/24"),
             mock.patch.object(server, "TLS_CERT", "/etc/cert.pem"),
             mock.patch.object(server, "TLS_KEY", "/etc/key.pem"),
+            mock.patch.object(server, "ALLOW_TRUSTED_LAN_ADMIN", False),
         ):
             server.Handler.do_GET(fake)
         code, html, _ctype, _headers = fake.responses[0]
