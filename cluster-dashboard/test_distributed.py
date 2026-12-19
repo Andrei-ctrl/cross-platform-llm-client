@@ -162,10 +162,22 @@ class DistributedTests(unittest.TestCase):
             "tensor_split": "1,3",
             "predicted_devices": [{"id": "RPC0"}, {"id": "RPC1"}],
         }
-        with mock.patch.object(
-            distributed.subprocess,
-            "run",
-            return_value=mock.Mock(stdout="llama-server --rpc 127.0.0.1:50052,192.168.1.14:50053 --device RPC0,RPC1 --tensor-split 1,3\n"),
+        command_bytes = (
+            b"llama-server\x00--rpc\x00"
+            b"127.0.0.1:50052,192.168.1.14:50053\x00--device\x00RPC0,RPC1\x00"
+            b"--tensor-split\x001,3\x00"
+        )
+        with (
+            mock.patch.object(
+                distributed.subprocess,
+                "run",
+                return_value=mock.Mock(stdout="llama-server --rpc 127.0.0.1:50052,192.168.1.14:50053 --device RPC0,RPC1 --tensor-split 1,3\n"),
+            ),
+            mock.patch.object(
+                distributed.Path,
+                "read_bytes",
+                return_value=command_bytes,
+            ),
         ):
             with mock.patch.object(distributed, "_allocation_lines", [
                 "load_tensors: RPC0[127.0.0.1:50052] model buffer size = 332 MiB",
@@ -195,7 +207,7 @@ class DistributedTests(unittest.TestCase):
         ]
         with (
             mock.patch.object(distributed, "get_core_profile", return_value={"name": "core", "endpoints": ("10.0.0.1:50052",)}),
-            mock.patch.object(distributed, "safe_tensor_split_override", return_value="4,10,4,31"),
+            mock.patch.object(distributed, "safe_tensor_split_override", return_value="4,10,4,30"),
             mock.patch.object(distributed, "model_file_mib", return_value=8566.0),
             mock.patch.object(distributed, "estimate_placement", return_value={
                 "ok": True,
@@ -216,8 +228,39 @@ class DistributedTests(unittest.TestCase):
                 phone_hosts=set(),
                 joint_list_devices=lambda _rpc: devices,
             )
-        self.assertEqual(plan["tensor_split"], "4,10,4,31")
+        self.assertEqual(plan["tensor_split"], "4,10,4,30")
         self.assertTrue(plan["placement"]["safe_tensor_split_override"])
+
+    def test_prepare_plan_ignores_safe_split_for_different_layer_count(self):
+        devices = [
+            {"id": f"RPC{i}", "endpoint": "10.0.0.1:50052", "total_mib": 20000, "free_mib": 19000}
+            for i in range(2)
+        ]
+        with (
+            mock.patch.object(distributed, "get_core_profile", return_value={"name": "core", "endpoints": ("10.0.0.1:50052",)}),
+            mock.patch.object(distributed, "safe_tensor_split_override", return_value="12,29"),
+            mock.patch.object(distributed, "model_file_mib", return_value=18.2),
+            mock.patch.object(distributed, "estimate_placement", return_value={
+                "ok": True,
+                "predicted_devices": devices,
+                "devices": devices,
+                "tensor_split": "1,5",
+                "n_layers": 6,
+            }),
+            mock.patch.object(distributed, "order_devices_by_endpoints", side_effect=lambda rows, _eps: rows),
+        ):
+            plan = distributed.prepare_launch_plan(
+                Path("model.gguf"),
+                {"approx_params": 15_000_000},
+                2048,
+                "fastest",
+                rpc_targets=lambda: "10.0.0.1:50052",
+                refresh_rpc=lambda **_kwargs: devices,
+                phone_hosts=set(),
+                joint_list_devices=lambda _rpc: devices,
+            )
+        self.assertEqual(plan["tensor_split"], "1,5")
+        self.assertFalse(plan["placement"].get("safe_tensor_split_override"))
 
     def test_build_server_command_adds_optional_runtime_flags(self):
         with (

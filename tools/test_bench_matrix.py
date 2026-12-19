@@ -21,6 +21,30 @@ import bench_matrix  # noqa: E402
 import benchmark_db  # noqa: E402
 import device_profiles  # noqa: E402
 
+_TEMP_DB_DIR = None
+_DEFAULT_DB_PATCH = None
+
+
+def setUpModule():
+    global _TEMP_DB_DIR, _DEFAULT_DB_PATCH
+    _TEMP_DB_DIR = tempfile.TemporaryDirectory()
+    _DEFAULT_DB_PATCH = patch.object(
+        benchmark_db,
+        "DEFAULT_DB_PATH",
+        Path(_TEMP_DB_DIR.name) / "benchmarks.sqlite",
+    )
+    _DEFAULT_DB_PATCH.start()
+
+
+def tearDownModule():
+    global _TEMP_DB_DIR, _DEFAULT_DB_PATCH
+    if _DEFAULT_DB_PATCH is not None:
+        _DEFAULT_DB_PATCH.stop()
+        _DEFAULT_DB_PATCH = None
+    if _TEMP_DB_DIR is not None:
+        _TEMP_DB_DIR.cleanup()
+        _TEMP_DB_DIR = None
+
 
 def operator_values(*cell_ids):
     return {

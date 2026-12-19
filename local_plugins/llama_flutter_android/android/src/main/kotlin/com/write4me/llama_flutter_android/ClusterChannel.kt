@@ -96,6 +96,8 @@ class ClusterChannel(
                     "peer" to status.optString("peer").takeIf { alive && it.isNotEmpty() },
                     "heldMb" to status.optLong("heldMb"),
                     "ramMb" to status.optLong("ramMb"),
+                    "totalRamMb" to status.optLong("totalRamMb", ClusterWorkerService.totalMemoryMb(context)),
+                    "cpuCount" to Runtime.getRuntime().availableProcessors(),
                     "bandwidth" to status.optDouble("bandwidth", 0.0),
                     "throttled" to (alive && status.optBoolean("throttled")),
                     "id" to ClusterWorkerService.workerId(context),

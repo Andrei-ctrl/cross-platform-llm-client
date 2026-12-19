@@ -42,7 +42,14 @@ The dashboard is the coordination boundary: it turns worker observations into sa
   client. It does not start or stop llama.cpp.
 - `worker_registry.py` provides stable device registration, token-protected
   heartbeat/metrics lifecycle and optional atomic JSON persistence. Registration
-  does not promote a worker into inference membership.
+  does not promote a worker into inference membership. `/api/state` merges
+  fresh registry memory telemetry into matching machine rows without changing
+  RPC membership.
+- `mdns_discovery.py` performs dependency-free DNS-SD discovery of
+  `_privatelm._tcp.local`. The dashboard attaches the phone worker's advertised
+  `ram` (measured available MiB) and optional `total` to the matching mobile
+  machine row; it does not synthesize a missing total or admit the phone into
+  RPC placement.
 - `security.py` requires a dashboard bearer token before a non-loopback bind is
   allowed to serve API requests and requires a TLS certificate pair for LAN
   binds. Browser sessions are issued through the login endpoint.

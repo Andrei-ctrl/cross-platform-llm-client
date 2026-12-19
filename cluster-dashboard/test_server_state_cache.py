@@ -77,16 +77,47 @@ class StateCacheMetadataTests(unittest.TestCase):
             for key, value in original.items():
                 server._cache[key] = value
 
-    def test_running_job_returns_cached_state_without_live_probe(self):
+    def test_running_job_keeps_cached_snapshot_without_blocking_probe(self):
         original_job = dict(server._job)
         original_state = server._cache.get("state")
         try:
-            server._job.update(running=True, action="llama_load", message="Working")
+            server._job.update(running=True, action="llama_load", model="fixture", message="Working")
             server._cache["state"] = {"machines": [{"name": "cached"}]}
-            with mock.patch.object(server, "build_state", side_effect=AssertionError("probe")):
+            with (
+                mock.patch.object(server, "build_state", side_effect=AssertionError("probe")),
+                mock.patch.object(server, "llama_server_healthy", return_value=False),
+            ):
                 snapshot = server.current_state()
             self.assertEqual(snapshot["machines"][0]["name"], "cached")
             self.assertTrue(snapshot["job"]["running"])
+            self.assertNotIn("llama", snapshot)
+        finally:
+            server._job.clear()
+            server._job.update(original_job)
+            server._cache["state"] = original_state
+
+    def test_healthy_requested_model_completes_stale_load_job(self):
+        original_job = dict(server._job)
+        original_state = server._cache.get("state")
+        try:
+            server._job.update(
+                running=True,
+                action="llama_load",
+                model="stories15M-q4_0",
+                message="Working",
+            )
+            server._cache["state"] = {"machines": []}
+            response = mock.MagicMock()
+            response.read.return_value = b'{"data":[{"id":"stories15M-q4_0"}]}'
+            response.__enter__.return_value = response
+            with (
+                mock.patch.object(server, "llama_server_healthy", return_value=True),
+                mock.patch.object(server.urllib.request, "urlopen", return_value=response),
+            ):
+                snapshot = server.current_state()
+            self.assertFalse(snapshot["job"]["running"])
+            self.assertTrue(snapshot["job"]["ok"])
+            self.assertIn("ready", snapshot["job"]["message"])
         finally:
             server._job.clear()
             server._job.update(original_job)

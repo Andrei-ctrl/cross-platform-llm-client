@@ -6,8 +6,9 @@ rpc_bind="${RPC_BIND:-0.0.0.0}"
 rpc_port="${RPC_PORT:-50053}"
 rpc_devices="${RPC_DEVICE_CSV:-CPU}"
 
-if [ -z "$rpc_binary" ]; then
+if [ -z "$rpc_binary" ] || [ "$rpc_binary" = "/opt/compute-kombinat/bin/ggml-rpc-server" ]; then
     for candidate in \
+        /opt/compute-kombinat/application/cluster-dashboard/runtime/ggml-rpc-server-b13501 \
         /opt/compute-kombinat/application/cluster-dashboard/runtime/ggml-rpc-server \
         /opt/compute-kombinat/bin/ggml-rpc-server; do
         if [ -x "$candidate" ]; then

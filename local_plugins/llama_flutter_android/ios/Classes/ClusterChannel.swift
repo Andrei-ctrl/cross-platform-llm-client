@@ -40,10 +40,19 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
             if !running, error == nil, let exitError = LlamaClusterWorker.lastError() {
                 error = exitError
             }
+            // If the worker survived an app transition before this channel
+            // measured memory, expose a measured usable-memory value instead
+            // of reporting 0.
+            if running && ramMb == 0 {
+                ramMb = Self.usableMemoryMb()
+            }
             var status: [String: Any] = [
                 "state": error != nil ? "error" : (running ? "running" : "stopped"),
                 "heldMb": LlamaClusterWorker.footprintMb(),
                 "ramMb": ramMb,
+                "totalRamMb": Self.totalMemoryMb(),
+                "throttled": false,
+                "cpuCount": Self.cpuCount(),
                 "bandwidth": bandwidth,
                 "id": Self.workerId,
             ]
@@ -79,7 +88,15 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
     }
 
     private func startWorker(port: Int) {
-        guard !LlamaClusterWorker.isRunning() else { return }
+        if LlamaClusterWorker.isRunning() {
+            // The native worker survives app transitions; re-publish
+            // Bonjour if the service was lost without restarting the worker.
+            if service == nil {
+                ramMb = Self.usableMemoryMb()
+                advertise(port: port)
+            }
+            return
+        }
         error = nil
         // iOS suspends apps that leave the screen, which would cut the master
         // off mid-token: keep the screen on while this device is a worker.
@@ -111,6 +128,7 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
                                  name: "PrivateLM \(UIDevice.current.name)", port: Int32(port))
         let txt: [String: Data] = [
             "ram": Data("\(ramMb)".utf8),
+            "total": Data("\(Self.totalMemoryMb())".utf8),
             "bw": Data(String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), bandwidth).utf8),
             "model": Data(UIDevice.current.model.utf8),
             "v": Data("rpc7".utf8),
@@ -122,6 +140,17 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
         self.service = service
     }
 
+    func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        NSLog("[LlamaCluster] Bonjour publish failed: %@", errorDict)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak sender] in
+            sender?.publish()
+        }
+    }
+
+    func netServiceDidPublish(_ sender: NetService) {
+        NSLog("[LlamaCluster] Bonjour published: %@", sender.name)
+    }
+
     /// What this device can hold as a worker. The increased-memory-limit
     /// entitlement lifts iOS's per-app limit to about all of RAM (8.2 GB on
     /// an 8 GB iPad), but the worker keeps its layers in GPU memory, so the
@@ -131,6 +160,16 @@ final class ClusterChannel: NSObject, NetServiceDelegate {
         guard let gpu = MTLCreateSystemDefaultDevice() else { return appLimit }
         let gpuMb = Int(gpu.recommendedMaxWorkingSetSize / (1024 * 1024))
         return min(appLimit, gpuMb)
+    }
+
+    /// Physical device RAM, measured by the OS (not the app's usable limit).
+    static func totalMemoryMb() -> Int {
+        Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
+    }
+
+    /// Logical CPUs active on this device, measured by the OS.
+    static func cpuCount() -> Int {
+        ProcessInfo.processInfo.activeProcessorCount
     }
 
     /// This device's lasting worker ID, so a master can find it again when

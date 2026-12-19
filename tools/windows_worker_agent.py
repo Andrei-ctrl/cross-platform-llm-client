@@ -47,17 +47,19 @@ def available_memory_mib() -> int | None:
 
 
 def collect_metrics(config: AgentConfig) -> dict[str, Any]:
+    """Return numeric telemetry only; descriptive metadata lives in capabilities."""
     available_mib = available_memory_mib()
     paused = bool(config.pause_file and config.pause_file.exists())
-    return {
-        "platform": platform.system().lower(),
-        "os_version": platform.version(),
-        "cpu_count": os.cpu_count(),
-        "memory_available_mib": available_mib,
+    metrics: dict[str, Any] = {
         "memory_reserve_mib": int(max(0.0, config.reserve_ram_gib) * 1024),
-        "paused": paused,
-        "agent_version": "1",
+        "paused": 1 if paused else 0,
     }
+    cpu_count = os.cpu_count()
+    if cpu_count is not None:
+        metrics["cpu_count"] = int(cpu_count)
+    if available_mib is not None:
+        metrics["memory_available_mib"] = int(available_mib)
+    return metrics
 
 
 class WorkerApiClient:
@@ -109,7 +111,14 @@ class WorkerApiClient:
             "name": platform.node() or self.config.device_id,
             "endpoints": {"lan": self.config.lan_endpoint, "tailscale": self.config.tailscale_endpoint},
             "rpc_endpoint": self.config.rpc_endpoint,
-            "capabilities": {"rpc": bool(self.config.rpc_endpoint), "target": bool(self.config.rpc_endpoint), "draft": False},
+            "capabilities": {
+                "rpc": bool(self.config.rpc_endpoint),
+                "target": bool(self.config.rpc_endpoint),
+                "draft": False,
+                "platform": platform.system().lower(),
+                "os_version": platform.version(),
+                "agent_version": "1",
+            },
             "resource_policy": {"reserve_ram_gib": self.config.reserve_ram_gib},
         }
         if self.token:

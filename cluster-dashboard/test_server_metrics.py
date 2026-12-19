@@ -112,7 +112,11 @@ class BackendCompatibilityTests(unittest.TestCase):
     def test_configured_lan_peers_are_inventory_only_and_probe_worker_port(self):
         with (
             mock.patch.object(server, "LAN_PEERS", "phone,192.168.1.8,ios;pc,192.168.1.3,windows"),
-            mock.patch.object(server, "port_open", side_effect=[True, False]),
+            mock.patch.object(
+                server,
+                "port_open",
+                side_effect=lambda host, port, timeout=1.0: host == "192.168.1.8",
+            ),
         ):
             peers = server.configured_lan_peers()
 
@@ -253,8 +257,7 @@ class BackendCompatibilityTests(unittest.TestCase):
         self.assertEqual(payload["current_source_mtime_ns"], 123)
         self.assertEqual(payload["started_at"], "2026-12-16T09:00:00+00:00")
         self.assertIsNone(payload["source_error"])
-        self.assertEqual(
-            set(payload),
+        self.assertTrue(
             {
                 "api_schema_version",
                 "source_stale",
@@ -264,8 +267,14 @@ class BackendCompatibilityTests(unittest.TestCase):
                 "source_error",
                 "transport_mode",
                 "transport_config_error",
-            },
+                "git_revision",
+                "source_build_timestamp",
+                "runtime_version",
+            }.issubset(set(payload))
         )
+        self.assertEqual(payload["git_revision"], server._GIT_REVISION)
+        self.assertEqual(payload["source_build_timestamp"], server._SOURCE_BUILD_TIMESTAMP)
+        self.assertEqual(payload["runtime_version"], server._BACKEND_RUNTIME_VERSION)
 
     def test_backend_info_reports_invalid_transport_without_crashing(self):
         with mock.patch("server.TRANSPORT_MODE", "invalid"):

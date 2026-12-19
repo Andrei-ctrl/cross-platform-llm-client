@@ -1,9 +1,15 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import windows_worker_agent as agent
+
+_DASHBOARD = Path(__file__).resolve().parent.parent / "cluster-dashboard"
+if str(_DASHBOARD) not in sys.path:
+    sys.path.insert(0, str(_DASHBOARD))
+from worker_registry import WorkerRegistry  # noqa: E402
 
 
 class FakeResponse:
@@ -47,6 +53,25 @@ class WorkerAgentTests(unittest.TestCase):
             metrics = agent.collect_metrics(self.config(pause))
         self.assertTrue(metrics["paused"])
         self.assertEqual(metrics["memory_reserve_mib"], 4096)
+        for key, value in metrics.items():
+            self.assertIsInstance(value, (int, float), key)
+            self.assertNotIsInstance(value, bool, key)
+
+    def test_collected_metrics_are_accepted_by_worker_registry(self):
+        config = self.config()
+        registry = WorkerRegistry()
+        token = registry.register(
+            {
+                "device_id": config.device_id,
+                "platform": "windows",
+                "endpoints": {"lan": config.lan_endpoint},
+            }
+        )["registration_token"]
+        row = registry.metrics(
+            config.device_id, agent.collect_metrics(config), token=token
+        )
+        self.assertIn("memory_reserve_mib", row["metrics"])
+        self.assertIn("paused", row["metrics"])
 
     def test_dry_run_has_no_network_dependency(self):
         config = self.config()

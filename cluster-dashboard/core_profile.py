@@ -9,9 +9,10 @@ stable defaults when unset.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Iterable
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterable, Mapping
 
+import membership_policy as _membership_policy
 from envfile import env
 
 CORE_PROFILE_NAME = "core"
@@ -240,3 +241,334 @@ def missing_required_endpoints(
             continue
         missing.append(key)
     return missing
+
+
+# ---------------------------------------------------------------------------
+# Capability-driven membership policy integration
+# ---------------------------------------------------------------------------
+#
+# The legacy LaunchProfile helpers above remain the compatibility surface.
+# The helpers below build deterministic MembershipPolicy objects from the same
+# ordered core/server-only membership and evaluate explicit canonical
+# candidates against them.  Policy evaluation itself is pure: only the policy
+# builders consult existing resolve_* configuration helpers.
+
+
+def _text(value: Any) -> str:
+    return str(value).strip() if value is not None else ""
+
+
+def _profile_field(profile: Any, key: str, default: Any = None) -> Any:
+    if isinstance(profile, Mapping):
+        return profile.get(key, default)
+    return getattr(profile, key, default)
+
+
+def _migrate_launch_profile(
+    profile: Any,
+    *,
+    operator_pins: Iterable[str] = (),
+    server_only_fallback: bool = False,
+    server_endpoint: str | None = None,
+) -> _membership_policy.MembershipPolicy:
+    """Migrate an existing core/server-only profile to MembershipPolicy.
+
+    The legacy profile's ordered endpoints/members are preserved.  Core keeps
+    PC before andruserver; server-only keeps its single server endpoint.
+    """
+    if profile is None:
+        raise ValueError("profile is required")
+    name = _text(_profile_field(profile, "name", "core")).lower() or "core"
+    pins = tuple(_text(pin) for pin in operator_pins if _text(pin))
+    if name == "core":
+        policy = _membership_policy.migrate_core_profile(
+            profile,
+            operator_pins=pins,
+        )
+        if server_only_fallback:
+            endpoints = [
+                normalize_endpoint(str(e))
+                for e in (_profile_field(profile, "endpoints", ()) or ())
+                if normalize_endpoint(str(e))
+            ]
+            fallback_endpoint = server_endpoint
+            if fallback_endpoint is None:
+                fallback_endpoint = endpoints[-1] if endpoints else resolve_server_endpoint()
+            policy = _membership_policy.with_server_only_fallback(
+                policy,
+                _membership_policy.migrate_server_only_profile(
+                    server_endpoint=fallback_endpoint
+                ),
+            )
+        return policy
+    if name == "server-only":
+        return _membership_policy.migrate_server_only_profile(
+            profile,
+            server_endpoint=server_endpoint,
+            operator_pins=pins,
+        )
+    raise ValueError(f"unsupported legacy profile: {name!r}")
+
+
+def core_membership_policy(
+    *,
+    profile: LaunchProfile | Mapping[str, Any] | None = None,
+    pc_endpoint: str | None = None,
+    server_endpoint: str | None = None,
+    operator_pins: Iterable[str] = (),
+    server_only_fallback: bool = False,
+) -> _membership_policy.MembershipPolicy:
+    """Build the migrated core membership policy (PC then andruserver).
+
+    When ``profile`` is supplied its ordered endpoints/members are migrated.
+    Otherwise endpoints resolve through the existing ``resolve_*`` config
+    helpers so env/config profiles keep identical behavior.  Set
+    ``server_only_fallback`` to attach an explicit server-only fallback policy.
+    """
+    if profile is not None:
+        policy = _migrate_launch_profile(
+            profile,
+            operator_pins=operator_pins,
+            server_only_fallback=server_only_fallback,
+            server_endpoint=server_endpoint,
+        )
+        if policy.name != CORE_PROFILE_NAME:
+            raise ValueError("expected a core profile")
+        return policy
+
+    pc = resolve_pc_endpoint(pc_endpoint)
+    server = resolve_server_endpoint(server_endpoint)
+    policy = _membership_policy.migrate_core_profile(
+        pc_endpoint=pc,
+        server_endpoint=server,
+        operator_pins=tuple(_text(pin) for pin in operator_pins if _text(pin)),
+    )
+    if server_only_fallback:
+        policy = _membership_policy.with_server_only_fallback(
+            policy,
+            _membership_policy.migrate_server_only_profile(server_endpoint=server),
+        )
+    return policy
+
+
+def server_only_membership_policy(
+    *,
+    profile: LaunchProfile | Mapping[str, Any] | None = None,
+    server_endpoint: str | None = None,
+    operator_pins: Iterable[str] = (),
+) -> _membership_policy.MembershipPolicy:
+    """Build the migrated server-only fallback membership policy."""
+    pins = tuple(_text(pin) for pin in operator_pins if _text(pin))
+    if profile is not None:
+        policy = _migrate_launch_profile(
+            profile,
+            operator_pins=pins,
+            server_endpoint=server_endpoint,
+        )
+        if policy.name != SERVER_ONLY_PROFILE_NAME:
+            raise ValueError("expected a server-only profile")
+        return policy
+    endpoint = resolve_server_endpoint(server_endpoint)
+    return _membership_policy.migrate_server_only_profile(
+        server_endpoint=endpoint,
+        operator_pins=pins,
+    )
+
+
+def migrate_profile_config(
+    config: Mapping[str, Any] | None = None,
+    *,
+    profile_name: str | None = None,
+    pc_endpoint: str | None = None,
+    server_endpoint: str | None = None,
+    operator_pins: Iterable[str] = (),
+    server_only_fallback: bool | None = None,
+) -> _membership_policy.MembershipPolicy:
+    """Migrate env/config style launch settings into a MembershipPolicy.
+
+    Recognizes ``LAUNCH_PROFILE``/``COMPUTE_KOMBINAT_LAUNCH_PROFILE``,
+    ``PC_ENDPOINT``/``SERVER_ENDPOINT``, pin keys and
+    ``server_only_fallback``.  Missing endpoints fall back to the existing
+    resolve_* config helpers.  Core preserves PC-then-andruserver order and
+    can attach an explicit server-only fallback.
+    """
+    cfg: Mapping[str, Any] = config if config is not None else {}
+    if not isinstance(cfg, Mapping):
+        raise TypeError("config must be a mapping")
+
+    nested_profile = cfg.get("profile")
+    if isinstance(nested_profile, Mapping) and (
+        "endpoints" in nested_profile or "members" in nested_profile
+    ):
+        pins = tuple(_text(pin) for pin in operator_pins if _text(pin))
+        if not pins:
+            raw_pins = cfg.get("operator_pins", cfg.get("pins", ()))
+            pins = tuple(_text(pin) for pin in _as_iterable(raw_pins) if _text(pin))
+        fallback_flag = (
+            bool(server_only_fallback)
+            if server_only_fallback is not None
+            else bool(
+                cfg.get("server_only_fallback") is True or cfg.get("fallback") is True
+            )
+        )
+        return _migrate_launch_profile(
+            nested_profile,
+            operator_pins=pins,
+            server_only_fallback=fallback_flag,
+            server_endpoint=(
+                server_endpoint
+                if server_endpoint is not None
+                else _text(cfg.get("SERVER_ENDPOINT") or cfg.get("server_endpoint")) or None
+            ),
+        )
+
+    raw_name = (
+        profile_name
+        or cfg.get("COMPUTE_KOMBINAT_LAUNCH_PROFILE")
+        or cfg.get("LAUNCH_PROFILE")
+        or cfg.get("launch_profile")
+        or cfg.get("profile_name")
+        or (nested_profile if isinstance(nested_profile, str) else "")
+        or cfg.get("name")
+        or "core"
+    )
+    name = _text(raw_name).lower() or "core"
+    if name not in {CORE_PROFILE_NAME, SERVER_ONLY_PROFILE_NAME}:
+        raise ValueError(f"unsupported legacy launch profile: {name!r}")
+
+    pins = tuple(_text(pin) for pin in operator_pins if _text(pin))
+    if not pins:
+        raw_pins = cfg.get("operator_pins", cfg.get("pins", ()))
+        pins = tuple(_text(pin) for pin in _as_iterable(raw_pins) if _text(pin))
+
+    pc_value = pc_endpoint if pc_endpoint is not None else (
+        cfg.get("PC_ENDPOINT") if cfg.get("PC_ENDPOINT") is not None else cfg.get("pc_endpoint")
+    )
+    server_value = server_endpoint if server_endpoint is not None else (
+        cfg.get("SERVER_ENDPOINT")
+        if cfg.get("SERVER_ENDPOINT") is not None
+        else cfg.get("server_endpoint")
+    )
+
+    if name == SERVER_ONLY_PROFILE_NAME:
+        endpoint = resolve_server_endpoint(server_value) if server_value is not None else resolve_server_endpoint()
+        return _membership_policy.migrate_server_only_profile(
+            server_endpoint=endpoint,
+            operator_pins=pins,
+        )
+
+    pc = resolve_pc_endpoint(pc_value) if pc_value is not None else resolve_pc_endpoint()
+    server = resolve_server_endpoint(server_value) if server_value is not None else resolve_server_endpoint()
+    policy = _membership_policy.migrate_core_profile(
+        pc_endpoint=pc,
+        server_endpoint=server,
+        operator_pins=pins,
+    )
+    fallback_flag = (
+        bool(server_only_fallback)
+        if server_only_fallback is not None
+        else bool(
+            cfg.get("server_only_fallback") is True or cfg.get("fallback") is True
+        )
+    )
+    if fallback_flag:
+        policy = _membership_policy.with_server_only_fallback(
+            policy,
+            _membership_policy.migrate_server_only_profile(server_endpoint=server),
+        )
+    return policy
+
+
+def _as_iterable(value: Any) -> Iterable[Any]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,) if value.strip() else ()
+    return value
+
+
+def _coerce_policy(
+    policy: Any,
+) -> _membership_policy.MembershipPolicy | Mapping[str, Any]:
+    if isinstance(policy, _membership_policy.MembershipPolicy):
+        return policy
+    if isinstance(policy, LaunchProfile):
+        return _migrate_launch_profile(policy)
+    if isinstance(policy, Mapping):
+        if "selectors" in policy or "schema_version" in policy:
+            return policy
+        return _migrate_launch_profile(policy)
+    raise TypeError("policy must be MembershipPolicy, LaunchProfile or mapping")
+
+
+def evaluate_profile(
+    policy: Any,
+    candidates: Iterable[Any],
+    *,
+    request: _membership_policy.MembershipRequest | Mapping[str, Any] | None = None,
+    now_seconds: float | None = None,
+) -> _membership_policy.MembershipDecision:
+    """Evaluate explicit candidates against a membership policy.
+
+    Pure with respect to configuration: no env reads, probing or I/O.  ``now``
+    must be supplied via ``request`` or ``now_seconds``.
+    """
+    coerced_policy = _coerce_policy(policy)
+    request_obj: Any = request
+    if now_seconds is not None:
+        if request is None:
+            request_obj = _membership_policy.MembershipRequest(
+                now_seconds=float(now_seconds)
+            )
+        elif isinstance(request, _membership_policy.MembershipRequest):
+            request_obj = replace(request, now_seconds=float(now_seconds))
+        elif isinstance(request, Mapping):
+            updated = dict(request)
+            updated["now_seconds"] = float(now_seconds)
+            request_obj = updated
+        else:
+            raise TypeError("request must be MembershipRequest, mapping or None")
+    return _membership_policy.evaluate_membership(
+        coerced_policy,
+        candidates,
+        request_obj,
+    )
+
+
+def profile_from_policy(
+    policy: Any,
+    candidates: Iterable[Any],
+    *,
+    request: _membership_policy.MembershipRequest | Mapping[str, Any] | None = None,
+    now_seconds: float | None = None,
+    name: str | None = None,
+    strict: bool = True,
+) -> LaunchProfile:
+    """Evaluate candidates and return a LaunchProfile-compatible result.
+
+    Endpoints preserve policy selector/pin order and rpc_csv is the ordered
+    comma join, matching legacy core/server-only launch profiles.
+    """
+    decision = evaluate_profile(
+        policy,
+        candidates,
+        request=request,
+        now_seconds=now_seconds,
+    )
+    if strict and not decision.ok:
+        details = list(decision.missing_required_selectors) + list(
+            decision.missing_required_pins
+        )
+        if decision.capacity_reason:
+            details.append(decision.capacity_reason)
+        raise ValueError(
+            f"membership policy '{decision.policy_name}' not satisfied"
+            + (": " + ", ".join(details) if details else "")
+        )
+    return LaunchProfile(
+        name=name or decision.policy_name,
+        endpoints=decision.endpoints,
+        members=tuple(
+            member.selector_id or member.device_id for member in decision.selected
+        ),
+    )

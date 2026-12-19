@@ -34,12 +34,13 @@ POOL_FIELDS = (
 def _local_path(raw_path: str, label: str) -> Path:
     if not raw_path.strip():
         raise ValueError(f"{label} path must not be empty")
-    path = Path(raw_path)
+    stripped = raw_path.strip()
+    windows_path = PureWindowsPath(stripped)
+    if stripped.startswith(("\\\\", "//")) or windows_path.drive.startswith("\\\\"):
+        raise ValueError(f"{label} must be a local path, not a network share")
+    path = Path(stripped)
     if not path.is_absolute():
         raise ValueError(f"{label} path must be absolute")
-    windows_path = PureWindowsPath(raw_path)
-    if raw_path.startswith(("\\\\", "//")) or windows_path.drive.startswith("\\\\"):
-        raise ValueError(f"{label} must be a local path, not a network share")
 
     if os.name == "nt":
         drive = PureWindowsPath(str(path)).drive

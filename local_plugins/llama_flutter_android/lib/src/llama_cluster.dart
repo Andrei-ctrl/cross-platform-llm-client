@@ -66,7 +66,14 @@ class ClusterWorkerStatus {
 
   /// Memory this worker holds, mostly the master's model layers.
   final int heldMb;
+
+  /// Measured memory available/usable for this worker, in MiB. Android reports
+  /// OS-available RAM (refreshed while running); iOS reports the app/GPU usable
+  /// limit measured when the worker starts.
   final int ramMb;
+
+  /// Physical device RAM measured by the OS, in MiB (0 if not exposed).
+  final int totalRamMb;
   final double bandwidth;
 
   /// Android is throttling the worker (slow cores, low CPU share).
@@ -78,20 +85,49 @@ class ClusterWorkerStatus {
   /// This device's lasting worker ID (put in its QR code).
   final String? id;
 
+  /// Logical CPUs measured by the OS (0 if not exposed).
+  final int cpuCount;
+
   const ClusterWorkerStatus({
     required this.state,
     this.error,
     this.peer,
     this.heldMb = 0,
     this.ramMb = 0,
+    this.totalRamMb = 0,
     this.bandwidth = 0,
     this.throttled = false,
     this.batteryUnrestricted = true,
     this.id,
+    this.cpuCount = 0,
   });
 
   bool get running => state == 'running';
   bool get starting => state == 'starting';
+
+  ClusterWorkerStatus copyWith({
+    int? heldMb,
+    int? ramMb,
+    int? totalRamMb,
+    double? bandwidth,
+    bool? throttled,
+    bool? batteryUnrestricted,
+    String? id,
+    int? cpuCount,
+  }) =>
+      ClusterWorkerStatus(
+        state: state,
+        error: error,
+        peer: peer,
+        heldMb: heldMb ?? this.heldMb,
+        ramMb: ramMb ?? this.ramMb,
+        totalRamMb: totalRamMb ?? this.totalRamMb,
+        bandwidth: bandwidth ?? this.bandwidth,
+        throttled: throttled ?? this.throttled,
+        batteryUnrestricted: batteryUnrestricted ?? this.batteryUnrestricted,
+        id: id ?? this.id,
+        cpuCount: cpuCount ?? this.cpuCount,
+      );
 }
 
 /// Phone cluster: one phone (the master) runs a model whose layers are
@@ -119,10 +155,12 @@ class LlamaCluster {
       peer: m['peer'] as String?,
       heldMb: (m['heldMb'] as num?)?.toInt() ?? 0,
       ramMb: (m['ramMb'] as num?)?.toInt() ?? 0,
+      totalRamMb: (m['totalRamMb'] as num?)?.toInt() ?? 0,
       bandwidth: (m['bandwidth'] as num?)?.toDouble() ?? 0,
       throttled: m['throttled'] as bool? ?? false,
       batteryUnrestricted: m['batteryUnrestricted'] as bool? ?? true,
       id: m['id'] as String?,
+      cpuCount: (m['cpuCount'] as num?)?.toInt() ?? 0,
     );
   }
 

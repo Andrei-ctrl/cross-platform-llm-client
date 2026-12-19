@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,14 +126,24 @@ class ServerDiagnosticsTests(unittest.TestCase):
             placement = {"ok": True, "tensor_split": "1,1"}
             workers = [{"endpoint": "10.0.0.1:50052", "id": "RPC0"}]
             cmd = ["llama-server.exe", "-m", "model.gguf"]
-            session = server_diagnostics.begin_session(
-                root,
-                "stories15M",
-                cmd,
-                placement,
-                workers,
-                meta={"id": "stories15M"},
-            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "COMPUTE_KOMBINAT_SAFE_RUNTIME": "0",
+                    "LLAMA_FLASH_ATTN": "",
+                    "LLAMA_NO_WARMUP": "0",
+                    "COMPUTE_KOMBINAT_SAFE_TENSOR_SPLIT": "",
+                },
+                clear=False,
+            ):
+                session = server_diagnostics.begin_session(
+                    root,
+                    "stories15M",
+                    cmd,
+                    placement,
+                    workers,
+                    meta={"id": "stories15M"},
+                )
             self.assertTrue((session.path / "launch_command.txt").is_file())
             self.assertTrue((session.path / "env.json").is_file())
             self.assertTrue((session.path / "workers.json").is_file())

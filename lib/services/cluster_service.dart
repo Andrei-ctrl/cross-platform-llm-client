@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:device_info_plus/device_info_plus.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
+import 'package:http/http.dart' as http;
 import 'package:llama_flutter_android/llama_flutter_android.dart';
 
 import '../core/constants.dart';
@@ -41,6 +43,204 @@ class _Phone {
   final double speed; // GB/s
   double assignedMb = 0;
   _Phone(this.worker, this.capacityMb, this.speed);
+}
+
+/// Normalizes an optional dashboard base URL for the worker registry API.
+/// Returns null when telemetry is not configured or the URL is unusable.
+/// The dashboard URL is telemetry-only and never becomes an RPC endpoint.
+String? normalizeClusterDashboardUrl(String? raw) {
+  var text = (raw ?? '').trim();
+  if (text.isEmpty) return null;
+  if (!text.contains('://')) text = 'http://$text';
+  final uri = Uri.tryParse(text);
+  if (uri == null ||
+      uri.host.isEmpty ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.query.isNotEmpty ||
+      uri.fragment.isNotEmpty) {
+    return null;
+  }
+  return text.replaceFirst(RegExp(r'/+$'), '');
+}
+
+/// Parses Android/Linux `/proc/meminfo` `MemTotal` (KiB) into MiB.
+/// Returns null when the value is absent or unreadable; never invents memory.
+int? parseClusterMemTotalMb(String meminfo) {
+  for (final raw in meminfo.split('\n')) {
+    final line = raw.trim();
+    if (!line.startsWith('MemTotal:')) continue;
+    final match = RegExp(r'(\d+)').firstMatch(line);
+    final kb = int.tryParse(match?.group(1) ?? '');
+    if (kb == null || kb <= 0) return null;
+    return kb ~/ 1024;
+  }
+  return null;
+}
+
+/// Counts logical CPUs from Android/Linux `/proc/cpuinfo`.
+int? parseClusterCpuCount(String cpuinfo) {
+  final pattern = RegExp(r'^processor\s*:');
+  final count = cpuinfo
+      .split('\n')
+      .where((line) => pattern.hasMatch(line.trim()))
+      .length;
+  return count > 0 ? count : null;
+}
+
+/// Numeric-only metrics for `POST /api/v1/workers/{id}/metrics`.
+///
+/// Unknown total/available memory, CPU count or bandwidth are omitted rather
+/// than estimated. Booleans are encoded as 0/1 because the registry rejects
+/// strings, booleans, negatives, nulls and non-finite numbers.
+Map<String, num> buildClusterTelemetryMetrics({
+  required ClusterWorkerStatus status,
+  int? totalRamMb,
+  int? cpuCount,
+}) {
+  final metrics = <String, num>{};
+  final total =
+      totalRamMb != null && totalRamMb > 0 ? totalRamMb : status.totalRamMb;
+  if (total > 0) metrics['memory_total_mib'] = total;
+  if (status.ramMb > 0) metrics['memory_available_mib'] = status.ramMb;
+  final cpus = cpuCount != null && cpuCount > 0 ? cpuCount : status.cpuCount;
+  if (cpus > 0) metrics['cpu_count'] = cpus;
+  metrics['held_mb'] = status.heldMb < 0 ? 0 : status.heldMb;
+  metrics['throttled'] = status.throttled ? 1 : 0;
+  if (status.bandwidth.isFinite && status.bandwidth > 0) {
+    metrics['bandwidth_gbps'] = status.bandwidth;
+  }
+  return metrics;
+}
+
+/// Body for `POST /api/v1/workers/register`.
+///
+/// The phone registers its LAN RPC endpoint as telemetry identity only; the
+/// configured dashboard URL (LAN or Tailscale) is used for the HTTP call and
+/// does not alter inference/RPC placement.
+Map<String, dynamic> buildClusterRegisterPayload({
+  required String deviceId,
+  required String platform,
+  required String name,
+  required String endpoint,
+  String? token,
+}) {
+  final trimmedName = name.trim();
+  final payload = <String, dynamic>{
+    'device_id': deviceId,
+    'platform': platform,
+    'name': trimmedName.isEmpty ? deviceId : trimmedName,
+    'endpoints': <String, dynamic>{'lan': endpoint},
+    'rpc_endpoint': endpoint,
+    'capabilities': <String, dynamic>{
+      'rpc': true,
+      // Phones remain telemetry candidates; do not opt into inference target
+      // placement through this registry client.
+      'target': false,
+      'draft': false,
+      'mobile': true,
+      'platform': platform,
+      'agent_version': '1',
+    },
+  };
+  final trimmedToken = token?.trim() ?? '';
+  if (trimmedToken.isNotEmpty) {
+    payload['registration_token'] = trimmedToken;
+  }
+  return payload;
+}
+
+/// Error returned by the dashboard worker registry API.
+class ClusterTelemetryHttpException implements Exception {
+  final int statusCode;
+  final String message;
+  const ClusterTelemetryHttpException(this.statusCode, this.message);
+
+  @override
+  String toString() => 'ClusterTelemetryHttpException($statusCode): $message';
+}
+
+/// Small HTTP client for the dashboard worker registry API.
+class ClusterWorkerTelemetryClient {
+  ClusterWorkerTelemetryClient({
+    required this.baseUrl,
+    http.Client? client,
+    this.timeout = const Duration(seconds: 5),
+  }) : _client = client ?? http.Client();
+
+  final String baseUrl;
+  final Duration timeout;
+  final http.Client _client;
+  bool _closed = false;
+
+  Future<Map<String, dynamic>> _post(
+      String path, Map<String, dynamic> payload) async {
+    final response = await _client
+        .post(
+          Uri.parse('$baseUrl$path'),
+          headers: const {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(timeout);
+    Map<String, dynamic>? decoded;
+    if (response.body.isNotEmpty) {
+      try {
+        final value = jsonDecode(response.body);
+        if (value is Map) decoded = value.cast<String, dynamic>();
+      } catch (_) {
+        // Non-JSON error pages are handled by the status check below.
+      }
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ClusterTelemetryHttpException(
+        response.statusCode,
+        decoded?['error']?.toString() ?? 'HTTP ${response.statusCode}',
+      );
+    }
+    return decoded ?? const <String, dynamic>{};
+  }
+
+  Future<String?> register(Map<String, dynamic> payload) async {
+    final result = await _post('/api/v1/workers/register', payload);
+    final token = result['registration_token'];
+    return token is String && token.isNotEmpty ? token : null;
+  }
+
+  Future<void> heartbeat({
+    required String deviceId,
+    required String token,
+    String state = 'ready',
+  }) =>
+      _post('/api/v1/workers/${Uri.encodeComponent(deviceId)}/heartbeat', {
+        'registration_token': token,
+        'state': state,
+      });
+
+  Future<void> sendMetrics({
+    required String deviceId,
+    required String token,
+    required Map<String, num> metrics,
+  }) =>
+      _post('/api/v1/workers/${Uri.encodeComponent(deviceId)}/metrics', {
+        'registration_token': token,
+        'metrics': metrics,
+      });
+
+  Future<void> unregister({
+    required String deviceId,
+    required String token,
+  }) =>
+      _post('/api/v1/workers/${Uri.encodeComponent(deviceId)}/unregister', {
+        'registration_token': token,
+      });
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _client.close();
+  }
 }
 
 /// Phone cluster: spread a GGUF model across phones on the same Wi-Fi.
@@ -89,6 +289,25 @@ class ClusterService extends GetxService {
   double? _localSpeed;
   Timer? _statusTimer;
 
+  /// Worker registry telemetry heartbeat/metrics interval. Must stay well
+  /// below the dashboard's 30 s stale heartbeat TTL.
+  static const Duration telemetryInterval = Duration(seconds: 10);
+  static const Duration _telemetryTimeout = Duration(seconds: 5);
+
+  Timer? _telemetryTimer;
+  ClusterWorkerTelemetryClient? _telemetryClient;
+  String? _telemetryBaseUrl;
+  String? _telemetryToken;
+  String? _telemetryDeviceId;
+  bool _telemetryRegistered = false;
+  bool _telemetryBusy = false;
+  int _telemetryGeneration = 0;
+  String? _lastTelemetryError;
+
+  int? _fallbackTotalRamMb;
+  int? _fallbackCpuCount;
+  bool _fallbackHardwareLoaded = false;
+
   ClusterRole get role => _workerRequested.value || worker.value.running
       ? ClusterRole.worker
       : enabled.value
@@ -128,6 +347,10 @@ class ClusterService extends GetxService {
   @override
   void onClose() {
     _statusTimer?.cancel();
+    _statusTimer = null;
+    _telemetryTimer?.cancel();
+    _telemetryTimer = null;
+    unawaited(_stopWorkerTelemetry());
     super.onClose();
   }
 
@@ -190,6 +413,8 @@ class ClusterService extends GetxService {
   Future<void> stopWorker() async {
     _workerRequested.value = false;
     _statusTimer?.cancel();
+    _statusTimer = null;
+    await _stopWorkerTelemetry();
     await LlamaCluster.stopWorker();
     await Future.delayed(const Duration(milliseconds: 600));
     await refreshWorkerStatus();
@@ -203,19 +428,248 @@ class ClusterService extends GetxService {
     _statusTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       await refreshWorkerStatus();
       final s = worker.value;
-      // Give the service a few seconds to come up before calling it stopped.
-      if (!s.running && !s.starting && ++checks > 3) {
+      if (s.running) {
+        checks = 0;
+      } else if (!s.starting && ++checks > 3) {
+        // Give the service a few seconds to come up before calling it stopped.
         _workerRequested.value = false;
         _statusTimer?.cancel();
+        _statusTimer = null;
+        await _stopWorkerTelemetry();
       }
     });
   }
 
   Future<void> refreshWorkerStatus() async {
     try {
-      worker.value = await LlamaCluster.workerStatus();
+      final status =
+          await _withMeasuredPlatformStatus(await LlamaCluster.workerStatus());
+      worker.value = status;
+      if (status.running) {
+        _startWorkerTelemetry();
+      } else if (!status.starting) {
+        unawaited(_stopWorkerTelemetry());
+      }
     } catch (e) {
       Get.find<AppLogService>().error('Cluster worker status failed', details: e);
+    }
+  }
+
+  /// Android's status map currently omits a few measured hardware fields.
+  /// Fill total RAM/CPU count from readable OS files instead of guessing, and
+  /// cache them because physical RAM and CPU count do not change.
+  Future<ClusterWorkerStatus> _withMeasuredPlatformStatus(
+      ClusterWorkerStatus status) async {
+    var total = status.totalRamMb;
+    var cpu = status.cpuCount;
+    if ((total <= 0 || cpu <= 0) && Platform.isAndroid) {
+      if (!_fallbackHardwareLoaded) {
+        _fallbackHardwareLoaded = true;
+        _fallbackTotalRamMb = await _readProcMemTotalMb();
+        _fallbackCpuCount = await _readProcCpuCount();
+      }
+      if (total <= 0 && _fallbackTotalRamMb != null) total = _fallbackTotalRamMb!;
+      if (cpu <= 0 && _fallbackCpuCount != null) cpu = _fallbackCpuCount!;
+    }
+    if (total == status.totalRamMb && cpu == status.cpuCount) return status;
+    return status.copyWith(
+      totalRamMb: total > 0 ? total : null,
+      cpuCount: cpu > 0 ? cpu : null,
+    );
+  }
+
+  static Future<int?> _readProcMemTotalMb() async {
+    try {
+      final text = utf8.decode(await File('/proc/meminfo').readAsBytes());
+      return parseClusterMemTotalMb(text);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<int?> _readProcCpuCount() async {
+    try {
+      final text = utf8.decode(await File('/proc/cpuinfo').readAsBytes());
+      return parseClusterCpuCount(text);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ── Worker telemetry (dashboard worker registry) ───────────────────────
+  //
+  // Optional opt-in reporting to `/api/v1/workers/*`: when
+  // `keyClusterDashboardUrl` is configured and this phone is a running
+  // worker, every 10 s it registers with the LAN RPC endpoint as identity,
+  // sends a heartbeat (`state: ready`) and numerically measured metrics
+  // (`memory_total_mib`, `memory_available_mib`, `cpu_count`, `held_mb`,
+  // `throttled` 0/1, optional `bandwidth_gbps`). Unknown values are omitted.
+  // The configured dashboard URL may be a LAN or Tailscale URL and is used
+  // only for telemetry, never for RPC placement. Registration tokens come
+  // from `keyClusterDashboardToken` (preconfigured) or from the register
+  // response and are persisted there for later calls. All network errors are
+  // caught/logged and never disrupt the worker. Stopping the worker or
+  // closing the app sends a best-effort unregister.
+
+  ({String url, String? token})? _telemetryConfig() {
+    try {
+      final url = normalizeClusterDashboardUrl(
+          _hive.getSetting<String>(AppConstants.keyClusterDashboardUrl));
+      if (url == null) return null;
+      final rawToken = _hive
+          .getSetting<String>(AppConstants.keyClusterDashboardToken)
+          ?.trim();
+      return (
+        url: url,
+        token: rawToken == null || rawToken.isEmpty ? null : rawToken,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _startWorkerTelemetry() {
+    if (_telemetryTimer != null) return;
+    if (_telemetryConfig() == null) return;
+    final status = worker.value;
+    final id = status.id;
+    if (!status.running || id == null || id.isEmpty) return;
+    final generation = ++_telemetryGeneration;
+    _telemetryTimer = Timer.periodic(telemetryInterval, (_) {
+      if (generation == _telemetryGeneration) {
+        unawaited(_runTelemetryTick(generation));
+      }
+    });
+    unawaited(_runTelemetryTick(generation));
+  }
+
+  Future<void> _runTelemetryTick(int generation) async {
+    if (_telemetryBusy || generation != _telemetryGeneration) return;
+    final status = worker.value;
+    if (!status.running) return;
+    final deviceId = status.id;
+    if (deviceId == null || deviceId.isEmpty) return;
+    final config = _telemetryConfig();
+    if (config == null) return;
+
+    _telemetryBusy = true;
+    try {
+      if (_telemetryBaseUrl != config.url) {
+        _telemetryClient?.close();
+        _telemetryClient = null;
+        _telemetryBaseUrl = config.url;
+        _telemetryRegistered = false;
+        _telemetryDeviceId = null;
+        _telemetryToken = config.token;
+      }
+      if (_telemetryDeviceId != deviceId) {
+        _telemetryDeviceId = deviceId;
+        _telemetryRegistered = false;
+      }
+      if (_telemetryToken == null && config.token != null) {
+        _telemetryToken = config.token;
+      }
+      final client = _telemetryClient ??
+          ClusterWorkerTelemetryClient(
+            baseUrl: config.url,
+            timeout: _telemetryTimeout,
+          );
+      _telemetryClient ??= client;
+      if (!_telemetryRegistered) {
+        final host = wifiAddress.value ?? await localWifiAddress();
+        if (host == null || host.isEmpty) return;
+        if (generation != _telemetryGeneration) return;
+        final endpoint = '$host:${LlamaCluster.defaultPort}';
+        final payload = buildClusterRegisterPayload(
+          deviceId: deviceId,
+          platform: Platform.isIOS ? 'ios' : 'android',
+          name: deviceName,
+          endpoint: endpoint,
+          token: _telemetryToken,
+        );
+        final issued = await client.register(payload);
+        if (generation != _telemetryGeneration) return;
+        if (issued != null && issued.isNotEmpty) {
+          _telemetryToken = issued;
+          if (issued != config.token) {
+            try {
+              await _hive.setSetting(
+                  AppConstants.keyClusterDashboardToken, issued);
+            } catch (_) {
+              // Keep the in-memory token for this session.
+            }
+          }
+        }
+        if (_telemetryToken == null || _telemetryToken!.isEmpty) {
+          _noteTelemetryFailure('dashboard did not issue a registration token');
+          return;
+        }
+        _telemetryRegistered = true;
+        _lastTelemetryError = null;
+        _logTelemetryInfo('Phone cluster telemetry registered with dashboard');
+      }
+      final token = _telemetryToken;
+      if (token == null || token.isEmpty) return;
+      await client.heartbeat(deviceId: deviceId, token: token, state: 'ready');
+      if (generation != _telemetryGeneration) return;
+      final metrics = buildClusterTelemetryMetrics(status: status);
+      await client.sendMetrics(
+        deviceId: deviceId,
+        token: token,
+        metrics: metrics,
+      );
+      if (generation != _telemetryGeneration) return;
+      _lastTelemetryError = null;
+    } on ClusterTelemetryHttpException catch (e) {
+      if (generation == _telemetryGeneration) {
+        if (e.statusCode == 404) _telemetryRegistered = false;
+        _noteTelemetryFailure('dashboard worker API returned ${e.statusCode}');
+      }
+    } catch (e) {
+      if (generation == _telemetryGeneration) {
+        _noteTelemetryFailure('dashboard telemetry failed: $e');
+      }
+    } finally {
+      if (generation == _telemetryGeneration) _telemetryBusy = false;
+    }
+  }
+
+  Future<void> _stopWorkerTelemetry() async {
+    final timer = _telemetryTimer;
+    if (timer == null && _telemetryClient == null) return;
+    _telemetryTimer = null;
+    timer?.cancel();
+    _telemetryGeneration++;
+    final client = _telemetryClient;
+    _telemetryClient = null;
+    final registered = _telemetryRegistered;
+    final deviceId = _telemetryDeviceId;
+    final token = _telemetryToken;
+    _telemetryRegistered = false;
+    _telemetryDeviceId = null;
+    _telemetryBusy = false;
+    if (client == null) return;
+    if (registered && deviceId != null && token != null && token.isNotEmpty) {
+      try {
+        await client.unregister(deviceId: deviceId, token: token);
+      } catch (e) {
+        _noteTelemetryFailure('dashboard unregister failed: $e');
+      }
+    }
+    client.close();
+  }
+
+  void _noteTelemetryFailure(String message) {
+    if (_lastTelemetryError == message) return;
+    _lastTelemetryError = message;
+    if (Get.isRegistered<AppLogService>()) {
+      Get.find<AppLogService>().warning('Phone cluster telemetry: $message');
+    }
+  }
+
+  void _logTelemetryInfo(String message) {
+    if (Get.isRegistered<AppLogService>()) {
+      Get.find<AppLogService>().info(message);
     }
   }
 

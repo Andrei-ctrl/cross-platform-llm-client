@@ -11,10 +11,59 @@ APP_DIR="${COMPUTE_KOMBINAT_APP_DIR:-/opt/compute-kombinat/application/cluster-d
 TLS_DIR="${COMPUTE_KOMBINAT_TLS_DIR:-/etc/compute-kombinat/tls}"
 TOKEN_DIR="${COMPUTE_KOMBINAT_TOKEN_DIR:-/home/cursor/.compute-kombinat}"
 TOKEN_FILE="$TOKEN_DIR/dashboard.auth"
+APPROVED_SOURCE_ROOT="${COMPUTE_KOMBINAT_APPROVED_SOURCE_ROOT:-/opt/compute-kombinat/releases}"
 LAN_IP="192.168.1.14"
 TAILSCALE_IP="100.119.147.60"
 HOSTNAME_SHORT="andruserver"
 HOSTNAME_FQDN="andruserver.tailc1abff.ts.net"
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+check_immutable_path() {
+  path="$1"
+  [ -e "$path" ] || die "missing path: $path"
+  uid="$(stat -c '%u' "$path" 2>/dev/null || true)"
+  [ "$uid" = "0" ] || die "refusing non-root-owned source path (uid ${uid:-unknown}): $path"
+  writable="$(find -P "$path" -maxdepth 0 \( -type d -o -type f \) \( -perm -002 -o -perm -020 \) -print 2>/dev/null || true)"
+  [ -z "$writable" ] || die "refusing group/world-writable source path: $path"
+}
+
+check_immutable_chain() {
+  current="$1"
+  [ -n "$current" ] || die "empty source path"
+  case "$current" in
+    /*) ;;
+    *) die "source path must be absolute and canonical: $current" ;;
+  esac
+  while :; do
+    check_immutable_path "$current"
+    if [ "$current" = "/" ]; then
+      break
+    fi
+    current="$(dirname "$current")"
+  done
+}
+
+validate_updater_source() {
+  candidate="$1"
+  approved_real="$(readlink -f "$APPROVED_SOURCE_ROOT" 2>/dev/null || true)" || approved_real=""
+  [ -n "$approved_real" ] && [ -d "$approved_real" ] ||
+    die "approved root-owned release root is missing: $APPROVED_SOURCE_ROOT"
+  check_immutable_chain "$approved_real"
+  [ ! -L "$candidate" ] || die "refusing symlinked updater source: $candidate"
+  resolved="$(readlink -f "$candidate" 2>/dev/null || true)" || resolved=""
+  [ -n "$resolved" ] || die "cannot resolve updater source: $candidate"
+  case "$resolved" in
+    "$approved_real"/*) ;;
+    *) die "updater source must resolve under approved root-owned release root $approved_real: $candidate" ;;
+  esac
+  check_immutable_chain "$resolved"
+  [ -f "$resolved" ] || die "updater source must be a regular file: $candidate"
+  RESOLVED_UPDATER="$resolved"
+}
 
 command -v openssl >/dev/null 2>&1 || { echo "openssl is required" >&2; exit 1; }
 if ! grep -q "validate_tls_configuration" "$APP_DIR/server.py" 2>/dev/null; then
@@ -27,15 +76,23 @@ if ! command -v avahi-daemon >/dev/null 2>&1 && command -v apt-get >/dev/null 2>
 fi
 # Keep the passwordless maintenance entry point aligned with the reviewed
 # repository copy. This is intentionally the only updater path that is
-# replaced by this privileged workflow.
+# replaced by this privileged workflow, and it must come from an immutable
+# root-owned release tree (never a user-writable worktree).
 UPDATER_SOURCE="$(dirname "$0")/compute-kombinat-update"
-if [ -f "$UPDATER_SOURCE" ]; then
-  install -o root -g root -m 0755 "$UPDATER_SOURCE" /usr/local/sbin/compute-kombinat-update
+if [ -e "$UPDATER_SOURCE" ] || [ -L "$UPDATER_SOURCE" ]; then
+  validate_updater_source "$UPDATER_SOURCE"
+  install -o root -g root -m 0755 "$RESOLVED_UPDATER" /usr/local/sbin/compute-kombinat-update
+fi
+if [ -L "$ENV_FILE" ]; then
+  die "refusing symlink environment file: $ENV_FILE"
 fi
 install -d -o cursor -g cursor -m 0700 "$TOKEN_DIR"
 install -d -o root -g compute-kombinat -m 0755 "$TLS_DIR"
 install -d -o root -g compute-kombinat -m 0750 "$(dirname "$ENV_FILE")"
 
+if [ -L "$TOKEN_FILE" ]; then
+  die "refusing symlink dashboard token file: $TOKEN_FILE"
+fi
 if [ ! -s "$TOKEN_FILE" ]; then
   umask 077
   token_tmp="$TOKEN_FILE.tmp.$$"
@@ -43,6 +100,10 @@ if [ ! -s "$TOKEN_FILE" ]; then
   install -o cursor -g cursor -m 0600 "$token_tmp" "$TOKEN_FILE"
   rm -f "$token_tmp"
 fi
+token_value="$(cat "$TOKEN_FILE")"
+case "$token_value" in
+  ""|*[!0-9a-fA-F]*) die "dashboard token file must contain only hex characters: $TOKEN_FILE" ;;
+esac
 
 CA_KEY="$TLS_DIR/compute-kombinat-ca.key"
 CA_CERT="$TLS_DIR/compute-kombinat-ca.crt"
@@ -50,6 +111,11 @@ SERVER_KEY="$TLS_DIR/dashboard.key"
 SERVER_CSR="$TLS_DIR/dashboard.csr"
 SERVER_CERT="$TLS_DIR/dashboard.crt"
 EXT_FILE="$TLS_DIR/dashboard.ext"
+for tls_path in "$CA_KEY" "$CA_CERT" "$SERVER_KEY" "$SERVER_CSR" "$SERVER_CERT" "$EXT_FILE"; do
+  if [ -L "$tls_path" ]; then
+    die "refusing symlink TLS material: $tls_path"
+  fi
+done
 
 if [ ! -s "$CA_KEY" ] || [ ! -s "$CA_CERT" ]; then
   umask 077
@@ -60,10 +126,17 @@ if [ ! -s "$CA_KEY" ] || [ ! -s "$CA_CERT" ]; then
     -addext "keyUsage=critical,keyCertSign,cRLSign"
 fi
 
-if [ ! -s "$SERVER_KEY" ] || [ ! -s "$SERVER_CERT" ]; then
+server_cert_valid=0
+if [ -s "$SERVER_KEY" ] && [ -s "$SERVER_CERT" ] &&
+   openssl x509 -in "$SERVER_CERT" -noout -checkend 86400 >/dev/null 2>&1 &&
+   openssl verify -CAfile "$CA_CERT" "$SERVER_CERT" >/dev/null 2>&1 &&
+   openssl x509 -in "$SERVER_CERT" -noout -text 2>/dev/null | grep -q 'IP Address:127\.0\.0\.1'; then
+  server_cert_valid=1
+fi
+if [ "$server_cert_valid" -ne 1 ]; then
   umask 077
   printf '%s\n' \
-    "subjectAltName=IP:$LAN_IP,IP:$TAILSCALE_IP,DNS:$HOSTNAME_SHORT,DNS:$HOSTNAME_SHORT.local,DNS:$HOSTNAME_FQDN" \
+    "subjectAltName=IP:127.0.0.1,IP:$LAN_IP,IP:$TAILSCALE_IP,DNS:$HOSTNAME_SHORT,DNS:$HOSTNAME_SHORT.local,DNS:$HOSTNAME_FQDN" \
     "extendedKeyUsage=serverAuth" > "$EXT_FILE"
   openssl req -new -newkey rsa:3072 -nodes \
     -keyout "$SERVER_KEY" -out "$SERVER_CSR" \
@@ -85,10 +158,21 @@ set_env() {
 
 set_env COMPUTE_KOMBINAT_BIND_HOST 0.0.0.0
 set_env COMPUTE_KOMBINAT_PORT 8787
-set_env COMPUTE_KOMBINAT_AUTH_TOKEN "$(cat "$TOKEN_FILE")"
+set_env COMPUTE_KOMBINAT_AUTH_TOKEN "$token_value"
 set_env COMPUTE_KOMBINAT_TRUSTED_NETWORKS 192.168.1.0/24
 set_env COMPUTE_KOMBINAT_TLS_CERT "$SERVER_CERT"
 set_env COMPUTE_KOMBINAT_TLS_KEY "$SERVER_KEY"
+set_env COMPUTE_KOMBINAT_CA_CERT "$CA_CERT"
+# The RPC worker defaults to 0.0.0.0 and relies on the firewall rules below to
+# restrict TCP/50053 to the LAN and Tailscale interfaces. Operators may pass an
+# explicit interface address via COMPUTE_KOMBINAT_RPC_BIND without changing
+# the live default when the variable is unset.
+if [ -n "${COMPUTE_KOMBINAT_RPC_BIND:-}" ]; then
+  case "$COMPUTE_KOMBINAT_RPC_BIND" in
+    *[!0-9A-Fa-f:.]*) die "COMPUTE_KOMBINAT_RPC_BIND must be an IP address: $COMPUTE_KOMBINAT_RPC_BIND" ;;
+  esac
+  set_env RPC_BIND "$COMPUTE_KOMBINAT_RPC_BIND"
+fi
 chmod 0640 "$ENV_FILE"
 chown root:compute-kombinat "$ENV_FILE"
 chown root:compute-kombinat "$SERVER_KEY" "$SERVER_CERT" "$CA_CERT"
@@ -125,8 +209,9 @@ systemctl daemon-reload
 systemctl enable compute-kombinat.target >/dev/null
 systemctl restart compute-kombinat.target
 sleep 2
-curl --fail --silent --show-error --insecure \
-  -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
+[ -s "$CA_CERT" ] || die "CA certificate is missing for TLS health verification: $CA_CERT"
+curl --fail --silent --show-error --cacert "$CA_CERT" \
+  -H "Authorization: Bearer $token_value" \
   "https://127.0.0.1:8787/api/models" >/dev/null
 
 echo "secure dashboard configured"

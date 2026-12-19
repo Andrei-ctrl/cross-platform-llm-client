@@ -34,6 +34,7 @@ class ClusterWorkerService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var running = false
     private var ramMb = 0L
+    private var totalRamMb = 0L
     private var bandwidth = 0.0
 
     companion object {
@@ -75,6 +76,13 @@ class ClusterWorkerService : Service() {
             am.getMemoryInfo(info)
             return info.availMem / (1024 * 1024)
         }
+
+        fun totalMemoryMb(context: Context): Long {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            return info.totalMem / (1024 * 1024)
+        }
     }
 
     /** Bound by the app (see ClusterChannel) only to share its priority. */
@@ -100,6 +108,7 @@ class ClusterWorkerService : Service() {
             // Measure before serving: free RAM and memory speed tell the
             // master how much to give this phone and how fast it runs.
             ramMb = availableRamMb(this)
+            totalRamMb = totalMemoryMb(this)
             bandwidth = ClusterNative.nativeMemBandwidth(threads)
             Log.i(TAG, "Worker: $threads threads, ${ramMb} MB free, %.1f GB/s".format(bandwidth))
             advertise(port)
@@ -125,6 +134,7 @@ class ClusterWorkerService : Service() {
             while (running) {
                 val peer = ClusterNative.nativeWorkerPeer()
                 val held = residentMb()
+                ramMb = availableRamMb(this)
                 writeStatus("running", peer = peer, heldMb = held)
                 val text = if (peer != null) {
                     "Sharing with master $peer · holding %.1f GB".format(held / 1024.0)
@@ -157,6 +167,7 @@ class ClusterWorkerService : Service() {
         val json = JSONObject()
             .put("state", state)
             .put("ramMb", ramMb)
+            .put("totalRamMb", totalRamMb)
             .put("bandwidth", bandwidth)
             .put("heldMb", heldMb)
             .put("throttled", isThrottled())
@@ -177,6 +188,7 @@ class ClusterWorkerService : Service() {
             serviceType = SERVICE_TYPE
             setPort(port)
             setAttribute("ram", ramMb.toString())
+            if (totalRamMb > 0) setAttribute("total", totalRamMb.toString())
             setAttribute("bw", "%.1f".format(java.util.Locale.US, bandwidth))
             setAttribute("model", Build.MODEL)
             setAttribute("v", "rpc7")

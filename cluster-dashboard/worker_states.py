@@ -286,8 +286,9 @@ def _step_membership(
     target_i = ladder_index(target)
     cur_i = ladder_index(state)
     if cur_i >= target_i:
+        # Re-asserting an already reached state must not fake a fresh
+        # successful probe timestamp.
         row["detail"] = detail
-        row["last_ok_at"] = time.time()
         return _store(ep, row)
 
     if state != required_from:
@@ -361,6 +362,34 @@ def mark_active_worker(
         detail=detail,
         name=name,
     )
+
+
+def standby(
+    endpoint: str,
+    *,
+    name: str | None = None,
+    detail: str = "standby: not in active placement",
+) -> dict[str, Any]:
+    """Return an inference member to standby without quarantining it.
+
+    Used when a new frozen placement no longer includes a previously active
+    worker. Qualification evidence (individually verified) is retained so the
+    worker can re-enter a future plan after a fresh joint verification.
+    """
+    ep = (endpoint or "").strip()
+    if not ep:
+        raise ValueError("endpoint required")
+    row = _row(ep)
+    if row is None:
+        return note_discovered(ep, name=name)
+    state = str(row.get("state") or "")
+    if state in MEMBERSHIP_STATES or state == ACTIVE_WORKER:
+        row["state"] = INDIVIDUALLY_VERIFIED
+        row["detail"] = detail
+        if name:
+            row["name"] = name
+        return _store(ep, row)
+    return row
 
 
 def quarantine(

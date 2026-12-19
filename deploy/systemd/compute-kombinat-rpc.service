@@ -9,6 +9,7 @@ PartOf=compute-kombinat.target
 Type=simple
 User=compute-kombinat
 Group=compute-kombinat
+SupplementaryGroups=video render
 WorkingDirectory=/opt/compute-kombinat
 EnvironmentFile=-/etc/compute-kombinat/compute-kombinat.env
 Environment=RPC_BINARY=/opt/compute-kombinat/application/cluster-dashboard/runtime/ggml-rpc-server-b13501

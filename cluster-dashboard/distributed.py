@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 from envfile import env
+import launch_plan as _launch_plan
 from layer_split import schedule_layers
+import memory_admission as _memory_admission
 from model_manager import ModelManager
 import placement_evidence as _placement_evidence
 from placement_evidence import DEVICE_LAYERS_RE, LAYER_RANGE_RE, TENSOR_SPLIT_LOG_RE
@@ -99,7 +101,7 @@ MODELS_DIR = Path(env("MODELS_DIR", "/var/lib/compute-kombinat/models" if os.nam
 _LOCAL_LLAMA_DEFAULT = (
     "/opt/compute-kombinat/bin/llama-server"
     if os.name != "nt"
-    else r"C:\Users\andru\llama-b11200-win-cuda\llama-server.exe"
+    else r"C:\Users\andru\llama-b13501-win-cuda\llama-server.exe"
 )
 LOCAL_LLAMA_SERVER = Path(env("LOCAL_LLAMA_SERVER", _LOCAL_LLAMA_DEFAULT))
 LLAMA_SERVER_HOST = env("LLAMA_SERVER_HOST", "127.0.0.1")
@@ -167,6 +169,31 @@ KNOWN_MODELS: list[dict] = [
         "quant": "Q4_K_M",
         "size_bytes": 19_851_336_576,
     },
+    {
+        "id": "qwen3.5-35b-a3b-q4_k_m",
+        "name": "Qwen3.5 35B A3B Q4_K_M",
+        "filename": "Qwen_Qwen3.5-35B-A3B-Q4_K_M.gguf",
+        "url": (
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-35B-A3B-GGUF/"
+            "resolve/main/Qwen_Qwen3.5-35B-A3B-Q4_K_M.gguf"
+        ),
+        "approx_params": 35_000_000_000,
+        "quant": "Q4_K_M",
+        "size_bytes": 22_285_080_384,
+    },
+    {
+        "id": "qwen3.5-35b-a3b-q3_k_m",
+        "name": "Qwen3.5 35B A3B Q3_K_M",
+        "filename": "Qwen_Qwen3.5-35B-A3B-Q3_K_M.gguf",
+        "url": (
+            "https://huggingface.co/bartowski/Qwen_Qwen3.5-35B-A3B-GGUF/"
+            "resolve/main/Qwen_Qwen3.5-35B-A3B-Q3_K_M.gguf"
+        ),
+        "approx_params": 35_000_000_000,
+        "quant": "Q3_K_M",
+        "size_bytes": 17_117_951_808,
+        "sha256": "eaef9194110fa86144b003e22f5058a3fb2810be0828c805ff0bec21601d2db8",
+    },
 ]
 
 _lock = threading.Lock()
@@ -183,6 +210,7 @@ _tensor_split: str | None = None
 _rpc_used: str | None = None
 _schedule_mode: str | None = None
 _launch_membership: dict | None = None
+_admission_evidence: dict | None = None
 _persisted_pid: int | None = None
 _diag_session: DiagnosticsSessionAnnotation | None = None
 _refresh_rpc_cb: Callable[..., list[dict]] | None = None
@@ -595,6 +623,33 @@ def estimate_placement(
         if sizes is None and profile.get("layer_sizes_mib"):
             sizes = list(profile["layer_sizes_mib"])
 
+    # Prefer exact GGUF tensor metadata over heuristics/profile stubs so
+    # placement and admission agree on real layer count (including uneven
+    # MoE layers). Fall back to profile/heuristic for placeholder paths.
+    if path is not None and path.is_file():
+        try:
+            import gguf_inspect as _gguf_inspect
+            gguf_info = _gguf_inspect.inspect_gguf(path)
+        except Exception:  # noqa: BLE001
+            gguf_info = None
+        if gguf_info is not None and gguf_info.ok and gguf_info.n_layers > 0:
+            layers = int(gguf_info.n_layers)
+            if len(gguf_info.layer_bytes) == gguf_info.n_layers:
+                sizes = list(gguf_info.layer_sizes_mib)
+                # Match the admission controller's deterministic policy for
+                # non-layer tensors: embedding on the first slot, output and
+                # global norms on the last slot. This keeps the scheduler's
+                # layer budget reconciled with actual GGUF bytes.
+                if sizes:
+                    sizes[0] += gguf_info.embedding_bytes / (1024 * 1024)
+                    sizes[-1] += (
+                        gguf_info.output_bytes
+                        + gguf_info.norm_bytes
+                        + gguf_info.other_bytes
+                    ) / (1024 * 1024)
+                if weight_mib <= 0:
+                    weight_mib = gguf_info.total_bytes / (1024 * 1024)
+
     if layers is None:
         layers = heuristic_n_layers(weight_mib)
 
@@ -679,7 +734,7 @@ def estimate_placement(
 def _server_binary() -> Path:
     if LOCAL_LLAMA_SERVER.is_file():
         return LOCAL_LLAMA_SERVER
-    for sub in ("llama-b11200-win-cuda", "llama-b11200-win-vulkan", "llama-b11200-win"):
+    for sub in ("llama-b13501-win-cuda", "llama-b11200-win-cuda", "llama-b11200-win-vulkan", "llama-b11200-win"):
         candidate = Path.home() / sub / "llama-server.exe"
         if candidate.is_file():
             return candidate
@@ -934,43 +989,280 @@ def _capture_last_known_good() -> LastKnownGoodSnapshot | None:
     )
 
 
-def build_server_command(
+def _launch_endpoint(device: dict) -> str:
+    raw = str(device.get("endpoint") or "").strip()
+    return normalize_endpoint(raw) or raw
+
+
+def _persistent_device_id(device: dict, endpoint: str) -> str:
+    """Stable backend identity for a launch slot, before local RPC renumbering."""
+    for key in ("backend_id", "device_key"):
+        value = str(device.get(key) or "").strip()
+        if value:
+            return value
+    device_id = str(device.get("id") or "").strip()
+    if endpoint and device_id:
+        return f"{endpoint}|{device_id}"
+    return device_id or endpoint
+
+
+def _validate_launch_device_ids(devices: list[dict], *, require_ids: bool) -> None:
+    """Reject missing (when required) or ambiguous device ids before spawning."""
+    seen: dict[str, str] = {}
+    for index, device in enumerate(devices):
+        rid = str(device.get("id") or "").strip()
+        if not rid:
+            if require_ids:
+                raise _launch_plan.PlanValidationError(
+                    f"RPC device at index {index} is missing an id."
+                )
+            continue
+        key = rid.upper()
+        if key in seen:
+            raise _launch_plan.PlanValidationError(f"Duplicate RPC device id {rid!r}.")
+        seen[key] = rid
+
+
+def _placement_candidate_rows(placement: dict | None) -> list[dict]:
+    if not isinstance(placement, dict):
+        return []
+    rows: list[dict] = []
+    fields = (
+        ("predicted_devices",)
+        if placement.get("predicted_devices")
+        else ("devices",)
+    )
+    for field in fields:
+        for raw in placement.get(field) or []:
+            if isinstance(raw, dict):
+                rows.append(raw)
+    return rows
+
+
+def _merge_device_rows_with_placement(
+    devices: list[dict], placement: dict | None
+) -> list[dict]:
+    """Merge placement metadata onto the ordered selected device snapshot.
+
+    The selected device order is authoritative. Placement rows only supply
+    missing fields (layers/split/memory evidence) and are never allowed to
+    reorder the launch.
+    """
+    placement_rows = _placement_candidate_rows(placement)
+    if not placement_rows:
+        return [dict(device) for device in devices]
+    by_id_endpoint: dict[tuple[str, str], dict] = {}
+    by_id: dict[str, list[dict]] = {}
+    by_backend: dict[str, list[dict]] = {}
+    by_endpoint: dict[str, list[dict]] = {}
+    for row in placement_rows:
+        endpoint = _launch_endpoint(row)
+        rid = str(row.get("id") or "").strip()
+        if rid:
+            by_id_endpoint[(endpoint, rid.casefold())] = row
+            by_id.setdefault(rid.casefold(), []).append(row)
+        for key in ("backend_id", "device_key"):
+            value = str(row.get(key) or "").strip()
+            if value:
+                by_backend.setdefault(value, []).append(row)
+        by_endpoint.setdefault(endpoint, []).append(row)
+
+    merged: list[dict] = []
+    for device in devices:
+        row = dict(device)
+        endpoint = _launch_endpoint(row)
+        rid = str(row.get("id") or "").strip().casefold()
+        match: dict | None = None
+        if rid:
+            match = by_id_endpoint.get((endpoint, rid))
+            if match is None:
+                candidates = by_id.get(rid) or []
+                compatible = [
+                    candidate
+                    for candidate in candidates
+                    if not endpoint
+                    or not _launch_endpoint(candidate)
+                    or _launch_endpoint(candidate) == endpoint
+                ]
+                if candidates and not compatible:
+                    raise _launch_plan.PlanValidationError(
+                        f"device id {rid!r} endpoint {endpoint!r} conflicts with "
+                        "the placement endpoint mapping"
+                    )
+                if len(compatible) == 1:
+                    match = compatible[0]
+        if match is None:
+            for key in ("backend_id", "device_key"):
+                value = str(row.get(key) or "").strip()
+                if not value:
+                    continue
+                candidates = by_backend.get(value) or []
+                if len(candidates) == 1:
+                    match = candidates[0]
+                    break
+                if len(candidates) > 1:
+                    for candidate in candidates:
+                        if _launch_endpoint(candidate) == endpoint:
+                            match = candidate
+                            break
+                    if match is not None:
+                        break
+        if match is None:
+            candidates = by_endpoint.get(endpoint) or []
+            if len(candidates) == 1:
+                match = candidates[0]
+        if match is not None:
+            combined = dict(match)
+            combined.update(row)
+            if not _launch_endpoint(combined) and _launch_endpoint(match):
+                combined["endpoint"] = match.get("endpoint")
+            merged.append(combined)
+        else:
+            merged.append(row)
+    return merged
+
+
+def _prepare_launch_plan_rows(
+    devices: list[dict],
+    *,
+    ctx: int,
+    model_path: Path | str,
+    tensor_split: str | None,
+    placement: dict | None = None,
+    schedule_mode: str = "fastest",
+    model_id: str = "",
+    quant: str | None = None,
+) -> tuple[_launch_plan.PlacementPlan, str, list[str], list[dict]]:
+    """Adapt ordered launch devices into one validated frozen placement plan."""
+    merged_rows = _merge_device_rows_with_placement(devices, placement)
+    split_text = str(tensor_split or "").strip()
+    adapter_rows = [dict(row) for row in merged_rows]
+    if not split_text:
+        parts: list[str] = []
+        for row in adapter_rows:
+            candidate = row.get("split")
+            if candidate is None or candidate == "":
+                candidate = row.get("layers")
+            if candidate is None or candidate == "":
+                candidate = 1
+            parts.append(str(candidate))
+        split_text = ",".join(parts)
+    else:
+        split_parts = [part.strip() for part in split_text.split(",")]
+        if len(split_parts) != len(adapter_rows):
+            # Let validate_plan report the cardinality mismatch explicitly
+            # rather than failing earlier on an incomplete adapter row.
+            for row in adapter_rows:
+                if row.get("layers") is None or row.get("layers") == "":
+                    row["layers"] = 1
+                if row.get("split") is None or row.get("split") == "":
+                    row["split"] = row["layers"]
+
+    persistent_ids: list[str] = []
+    for index, row in enumerate(adapter_rows):
+        endpoint = _launch_endpoint(row)
+        persistent = _persistent_device_id(row, endpoint)
+        if not persistent:
+            raise _launch_plan.PlanValidationError(
+                f"RPC device at index {index} is missing a persistent backend id."
+            )
+        plan_row = dict(row)
+        if endpoint:
+            plan_row["endpoint"] = endpoint
+        plan_row["backend_id"] = persistent
+        persistent_ids.append(persistent)
+        adapter_rows[index] = plan_row
+
+    adapter_placement: dict[str, Any] = {
+        "ok": True,
+        "tensor_split": split_text,
+        "predicted_devices": adapter_rows,
+    }
+    if isinstance(placement, dict):
+        if placement.get("ok") is False:
+            raise _launch_plan.PlacementPlanningError(
+                str(placement.get("error") or "placement is not ok")
+            )
+        assumptions = placement.get("assumptions")
+        if assumptions:
+            adapter_placement["assumptions"] = assumptions
+
+    try:
+        resolved_ctx = int(ctx)
+    except (TypeError, ValueError) as exc:
+        raise _launch_plan.PlanValidationError(
+            "ctx must be a positive integer"
+        ) from exc
+    mode = str(schedule_mode or "fastest").strip().lower()
+    if mode not in VALID_SCHEDULE_MODES:
+        mode = "fastest"
+    request = _launch_plan.PlacementRequest(
+        model_path=str(model_path),
+        model_id=str(model_id or ""),
+        quant=quant,
+        ctx=resolved_ctx,
+        schedule_mode=mode,
+        # The launch adapter may be called with the compact device snapshot
+        # used by existing callers, which carries ordering/split but not a
+        # measured free-memory sample. Real planner rows keep their evidence;
+        # the adapter marks this fallback as an explicit policy assumption.
+        policy_flags={
+            _launch_plan.POLICY_ALLOW_MISSING_MEMORY_EVIDENCE: True,
+        },
+    )
+    plan = _launch_plan.placement_plan_from_dict(adapter_placement, request)
+    return plan, split_text, persistent_ids, adapter_rows
+
+
+def _compile_launch_plan_command(
+    plan: _launch_plan.PlacementPlan,
+    *,
+    server_binary: Path | str,
+    model_path: Path | str,
+    ctx: int,
+    extra_args: Iterable[str] = (),
+) -> tuple[list[str], _launch_plan.RpcCommandPlan]:
+    command_plan = _launch_plan.compile_rpc_command(
+        plan,
+        server_binary=str(server_binary),
+        model_path=str(model_path),
+        host=LLAMA_SERVER_HOST,
+        port=LLAMA_SERVER_PORT,
+        ctx=int(ctx),
+        extra_args=[str(arg) for arg in extra_args],
+    )
+    _launch_plan.validate_rpc_command_plan(command_plan, plan)
+    return list(command_plan.argv), command_plan
+
+
+def _set_argv_flag(argv: list[str], flag: str, value: str | None) -> None:
+    try:
+        index = argv.index(flag)
+    except ValueError:
+        return
+    if value is None:
+        if index + 1 < len(argv):
+            del argv[index:index + 2]
+        else:
+            del argv[index]
+        return
+    if index + 1 >= len(argv):
+        raise _launch_plan.PlanValidationError(f"argv flag {flag} is missing its value")
+    argv[index + 1] = str(value)
+
+
+def _legacy_server_command_argv(
+    exe: Path,
     model_path: Path,
     rpc: str,
     ctx: int,
     tensor_split: str | None,
-    devices: list[dict] | None = None,
-    *,
-    renumber_devices: bool = False,
-    preserve_rpc: bool = False,
+    devices: list[dict] | None,
+    debug_args: list[str],
+    runtime_args: list[str],
 ) -> list[str]:
-    """Build llama-server argv from one ordered device snapshot.
-
-    ``rpc``, ``--device``, and ``--tensor-split`` all derive from the same
-    frozen membership (no independent reordering).
-    """
-    exe = _server_binary()
+    """Retain the historical no-device command shape."""
     ordered = [dict(device) for device in (devices or [])]
-    if renumber_devices and ordered:
-        # A scheduler may select a subset of a larger joint probe. The
-        # coordinator's --rpc list then starts at RPC0 again, so preserve the
-        # selected order while remapping global probe ids to local ids.
-        for index, device in enumerate(ordered):
-            device["id"] = f"RPC{index}"
-    if ordered and not preserve_rpc:
-        # Helper mode derives a unique endpoint list from the snapshot.
-        # Live joint launches preserve the full list so global RPC IDs remain
-        # valid when placement selects only a subset of devices.
-        endpoints: list[str] = []
-        seen_endpoints: set[str] = set()
-        for device in ordered:
-            endpoint = normalize_endpoint(str(device.get("endpoint") or "")) or str(
-                device.get("endpoint") or ""
-            )
-            if endpoint and endpoint not in seen_endpoints:
-                seen_endpoints.add(endpoint)
-                endpoints.append(endpoint)
-        rpc = ",".join(endpoints) or rpc
     args = [
         str(exe),
         "-m",
@@ -1000,15 +1292,157 @@ def build_server_command(
         args.extend(["--device", device_csv])
     if tensor_split:
         args.extend(["--tensor-split", tensor_split])
-    args.extend(llama_debug_verbose_args())
-    args.extend(llama_runtime_args())
+    args.extend(debug_args)
+    args.extend(runtime_args)
     return args
 
 
+def build_server_command(
+    model_path: Path,
+    rpc: str,
+    ctx: int,
+    tensor_split: str | None,
+    devices: list[dict] | None = None,
+    *,
+    renumber_devices: bool = False,
+    preserve_rpc: bool = False,
+) -> list[str]:
+    """Build llama-server argv from one ordered device snapshot.
+
+    ``rpc``, ``--device``, and ``--tensor-split`` all derive from the same
+    frozen placement plan (no independent reordering).  Legacy modes keep
+    their historical argv shape: ``renumber_devices`` maps the selected subset
+    to local RPC0.. slots, while the default preserves snapshot device ids.
+    """
+    exe = _server_binary()
+    ordered = [dict(device) for device in (devices or [])]
+    debug_args = list(llama_debug_verbose_args())
+    runtime_args = list(llama_runtime_args())
+    if not ordered:
+        return _legacy_server_command_argv(
+            exe,
+            model_path,
+            rpc,
+            ctx,
+            tensor_split,
+            None,
+            debug_args,
+            runtime_args,
+        )
+
+    _validate_launch_device_ids(ordered, require_ids=not renumber_devices)
+    plan, _split_text, _persistent_ids, _adapter_rows = _prepare_launch_plan_rows(
+        ordered,
+        ctx=ctx,
+        model_path=model_path,
+        tensor_split=tensor_split,
+        placement=None,
+        schedule_mode="fastest",
+        model_id="",
+        quant=None,
+    )
+    argv, _command_plan = _compile_launch_plan_command(
+        plan,
+        server_binary=exe,
+        model_path=model_path,
+        ctx=ctx,
+        extra_args=[*debug_args, *runtime_args],
+    )
+    if preserve_rpc:
+        _set_argv_flag(argv, "--rpc", rpc)
+    if not renumber_devices:
+        # Preserve the historical global device-id CSV for non-renumbered
+        # launches; the plan still validated ordering, endpoints and splits.
+        device_csv = offload_device_csv(rpc, ordered or None)
+        _set_argv_flag(argv, "--device", device_csv)
+    if not str(tensor_split or "").strip():
+        _set_argv_flag(argv, "--tensor-split", None)
+    return argv
+
+
+def _record_admission_evidence(evidence: dict | None) -> None:
+    global _admission_evidence
+    with _lock:
+        _admission_evidence = dict(evidence) if isinstance(evidence, dict) else evidence
+
+
+def _plan_admission_rows(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    placement = plan.get("placement") if isinstance(plan.get("placement"), dict) else {}
+    raw = (
+        placement.get("predicted_devices")
+        or placement.get("devices")
+        or plan.get("devices")
+        or []
+    )
+    return [dict(row) for row in raw if isinstance(row, dict)]
+
+
+def _plan_has_explicit_model_sizes(plan: dict[str, Any]) -> bool:
+    placement = plan.get("placement") if isinstance(plan.get("placement"), dict) else {}
+    keys = (
+        "model_sizes",
+        "layer_bytes",
+        "layer_sizes_mib",
+        "tensor_sizes",
+        "gguf_info",
+    )
+    return any(plan.get(key) is not None or placement.get(key) is not None for key in keys)
+
+
+def _validate_plan_admission(
+    plan: dict[str, Any],
+    *,
+    path: Path,
+    ctx: int,
+    meta: dict | None,
+    phone_hosts: set[str] | None,
+    allow_missing_model: bool,
+) -> dict[str, Any]:
+    """Run final placement admission outside any coordinator lock."""
+    placement = plan.get("placement") if isinstance(plan.get("placement"), dict) else {}
+    rows = _plan_admission_rows(plan)
+    meta = meta or {}
+    # Derive the command RPC list from the selected placement rows, not the
+    # full joint-probe membership; a subset launch legitimately uses only the
+    # endpoints in its predicted placement.
+    selected_rpc = ""
+    selected_endpoints: list[str] = []
+    for row in rows:
+        endpoint = normalize_endpoint(str(row.get("endpoint") or ""))
+        if endpoint and endpoint not in selected_endpoints:
+            selected_endpoints.append(endpoint)
+    selected_rpc = ",".join(selected_endpoints)
+    kwargs: dict[str, Any] = {
+        "devices": rows,
+        "placement": placement,
+        "model_path": path,
+        "tensor_split": plan.get("tensor_split") or placement.get("tensor_split"),
+        "rpc": selected_rpc or None,
+        "ctx": int(ctx),
+        "kv_mib": placement.get("kv_mib"),
+        "approx_params": meta.get("approx_params"),
+        "phone_hosts": phone_hosts,
+        "allow_missing_model": allow_missing_model,
+    }
+    for key in (
+        "model_sizes",
+        "gguf_info",
+        "layer_bytes",
+        "layer_sizes_mib",
+        "tensor_sizes",
+    ):
+        value = plan.get(key)
+        if value is None:
+            value = placement.get(key)
+        if value is not None:
+            kwargs[key] = value
+    return _memory_admission.validate_launch_admission(**kwargs)
 
 
 # Keep the historical distributed.* API stable while routing calls through the
 # focused evidence module.
+validate_launch_admission = _memory_admission.validate_launch_admission
+AdmissionError = _memory_admission.AdmissionError
 parse_actual_allocation = _placement_evidence.parse_actual_allocation
 placement_match = _placement_evidence.placement_match
 placement_verification = _placement_evidence.placement_verification
@@ -1018,14 +1452,26 @@ _splits_equivalent = _placement_evidence._splits_equivalent
 
 
 def refresh_actual_allocation() -> dict | None:
-    """Re-parse allocation logs into _actual_allocation (call under or outside lock)."""
+    """Re-parse allocation logs into _actual_allocation (call under or outside lock).
+
+    Never erase stronger runtime evidence (for example runtime_process_allocation
+    evidence from /proc command line + model buffers) just because the legacy
+    log-line parser found nothing on a newer llama.cpp build.
+    """
     global _actual_allocation
     with _lock:
         lines = list(_allocation_lines) + list(_log_lines)
     parsed = parse_actual_allocation(lines)
     with _lock:
-        _actual_allocation = parsed
-    return parsed
+        current = _actual_allocation
+        if parsed is not None:
+            current_source = str((current or {}).get("source") or "")
+            if current is None or current_source != "runtime_log":
+                _actual_allocation = parsed
+                current = parsed
+        elif current is not None:
+            parsed = current
+        return current
 
 
 def runtime_process_allocation(pid: int | None, predicted: dict | None) -> dict | None:
@@ -1100,10 +1546,21 @@ def runtime_process_allocation(pid: int | None, predicted: dict | None) -> dict 
         endpoint = normalize_endpoint(raw)
         if endpoint and endpoint not in endpoint_order:
             endpoint_order.append(endpoint)
+    def _local_rpc_sort_key(local_id: str) -> tuple[int, str]:
+        match = re.search(r"(\d+)$", local_id)
+        return (int(match.group(1)) if match else 10**6, local_id)
+
     for endpoint in endpoint_order:
-        for local_id in ("RPC0", "RPC1"):
-            if (endpoint, local_id) in observed_buffers:
-                expected_pairs.append((endpoint, local_id))
+        local_ids = sorted(
+            {
+                local_id
+                for (observed_endpoint, local_id) in observed_buffers
+                if observed_endpoint == endpoint
+            },
+            key=_local_rpc_sort_key,
+        )
+        for local_id in local_ids:
+            expected_pairs.append((endpoint, local_id))
     if len(expected_pairs) != len(device_ids):
         return None
     cursor = 0
@@ -1218,6 +1675,9 @@ def server_healthy() -> bool:
 
 def reset_deployment_for_tests() -> None:
     global _inference_active, _last_exit_noted, _joint_list_devices_cb
+    global _admission_evidence
+    with _lock:
+        _admission_evidence = None
     with _deployment_lock:
         _deployment.clear()
         _deployment.update(
@@ -1457,6 +1917,18 @@ def build_recovery_deps(
                 joint_list_devices=joint_probe,
                 profile=reduced_profile,
             )
+            # load_model recalculates placement from fresh device memory; it
+            # can legitimately pick a different split than the pre-reload
+            # estimate. Verify the reload against the plan actually launched.
+            with _lock:
+                launched_placement = deepcopy(_placement) if _placement else None
+            if (
+                isinstance(placement, dict)
+                and isinstance(launched_placement, dict)
+                and (launched_placement.get("predicted_devices") or launched_placement.get("devices"))
+            ):
+                placement.clear()
+                placement.update(launched_placement)
             return {"ok": True, "message": "validated core reload completed"}
         except Exception as exc:  # noqa: BLE001 — recovery reports actionable stop
             return {"ok": False, "error": str(exc)}
@@ -1746,60 +2218,101 @@ def _start_server_process(
     schedule_mode: str,
     devices: list[dict] | None = None,
     membership: dict | None = None,
+    phone_hosts: set[str] | None = None,
 ) -> None:
     global _proc, _log_thread, _ready, _error, _loaded, _placement
     global _tensor_split, _rpc_used, _actual_allocation, _schedule_mode
-    global _launch_membership, _diag_session
+    global _launch_membership, _diag_session, _admission_evidence
     if _diag_session is not None:
         _finalize_diag_session(None, reason="superseded")
-    snapshot = [dict(device) for device in (devices or (membership or {}).get("devices") or [])]
+    raw_snapshot = [
+        dict(device)
+        for device in (devices or (membership or {}).get("devices") or [])
+    ]
     # A joint probe may assign global RPC ids (for example RPC2/RPC3), but a
     # subset launch has a shorter --rpc list and llama.cpp renumbers it from
-    # RPC0. Derive the command and evidence from one local launch snapshot so
-    # a server-only placement cannot silently target the wrong endpoint.
-    launch_rpc_parts: list[str] = []
-    seen_endpoints: set[str] = set()
-    id_map: dict[str, str] = {}
-    for index, device in enumerate(snapshot):
-        endpoint = normalize_endpoint(str(device.get("endpoint") or ""))
-        if endpoint and endpoint not in seen_endpoints:
-            seen_endpoints.add(endpoint)
-            launch_rpc_parts.append(endpoint)
-        old_id = str(device.get("id") or "").strip()
-        new_id = f"RPC{index}"
-        if old_id:
-            id_map[old_id] = new_id
-        device["id"] = new_id
+    # RPC0. Freeze one placement plan for the selected order, then derive the
+    # argv and local evidence mapping from that same plan.
+    if not raw_snapshot:
+        raise _launch_plan.PlanValidationError(
+            "Cannot launch without an ordered RPC device snapshot."
+        )
+    _validate_launch_device_ids(raw_snapshot, require_ids=False)
+    meta = meta or {}
+    plan, _split_text, _persistent_ids, _adapter_rows = _prepare_launch_plan_rows(
+        raw_snapshot,
+        ctx=ctx,
+        model_path=path,
+        tensor_split=tensor_split,
+        placement=placement,
+        schedule_mode=schedule_mode,
+        model_id=str(meta.get("id") or ""),
+        quant=meta.get("quant"),
+    )
+    debug_args = list(llama_debug_verbose_args())
+    runtime_args = list(llama_runtime_args())
+    cmd, command_plan = _compile_launch_plan_command(
+        plan,
+        server_binary=_server_binary(),
+        model_path=path,
+        ctx=ctx,
+        extra_args=[*debug_args, *runtime_args],
+    )
+    has_tensor_split = bool(str(tensor_split or "").strip())
+    if not has_tensor_split:
+        _set_argv_flag(cmd, "--tensor-split", None)
+
+    merged_rows = _merge_device_rows_with_placement(raw_snapshot, placement)
+    snapshot: list[dict] = []
+    for index, row in enumerate(merged_rows):
+        local = dict(row)
+        endpoint = _launch_endpoint(local)
+        local["id"] = f"RPC{index}"
         if endpoint:
-            device["device_key"] = f"{endpoint}|{new_id}"
-    launch_rpc = ",".join(launch_rpc_parts) or rpc
-    launch_placement = dict(placement)
-    for field in ("predicted_devices", "devices"):
-        rows = []
-        for raw in placement.get(field) or []:
-            row = dict(raw)
-            old_id = str(row.get("id") or "").strip()
-            if old_id in id_map:
-                row["id"] = id_map[old_id]
-                endpoint = normalize_endpoint(str(row.get("endpoint") or ""))
-                if endpoint:
-                    row["device_key"] = f"{endpoint}|{id_map[old_id]}"
-            rows.append(row)
-        launch_placement[field] = rows
+            local["device_key"] = f"{endpoint}|RPC{index}"
+        slot = plan.slots[index]
+        if local.get("layers") is None:
+            local["layers"] = slot.layers
+        if local.get("layer_range") is None:
+            local["layer_range"] = list(slot.layer_range)
+        if local.get("split") is None:
+            local["split"] = slot.split
+        snapshot.append(local)
+
+    launch_rpc = ",".join(command_plan.rpc_endpoints) or rpc
+    launch_placement = dict(placement) if isinstance(placement, dict) else {}
+    launch_placement["predicted_devices"] = [dict(row) for row in snapshot]
+    launch_placement["devices"] = [dict(row) for row in snapshot]
+    if has_tensor_split:
+        launch_placement["tensor_split"] = command_plan.tensor_split
+    # Final fail-closed admission gate: validate the exact generated command
+    # and ordered local device snapshot before any process/diagnostics state is
+    # created.  Never run inside _lock.
+    try:
+        admission = _memory_admission.validate_launch_admission(
+            argv=cmd,
+            devices=snapshot,
+            placement=launch_placement,
+            model_path=path,
+            ctx=ctx,
+            kv_mib=placement.get("kv_mib") if isinstance(placement, dict) else None,
+            approx_params=meta.get("approx_params"),
+            phone_hosts=phone_hosts,
+            allow_missing_model=not Path(path).is_file(),
+        )
+    except _memory_admission.AdmissionError as exc:
+        with _lock:
+            _error = str(exc)
+            _admission_evidence = exc.as_dict()
+        raise
+    launch_placement["admission"] = admission
+    _record_admission_evidence(admission)
     # The caller uses this placement again when health-only evidence is the
     # strongest evidence available. Keep that object aligned with the local
     # launch ids, rather than falling back to the global joint-probe ids.
-    placement.clear()
-    placement.update(launch_placement)
-    cmd = build_server_command(
-        path,
-        launch_rpc,
-        ctx,
-        tensor_split,
-        devices=snapshot,
-        renumber_devices=False,
-        preserve_rpc=False,
-    )
+    if isinstance(placement, dict):
+        placement.clear()
+        placement.update(launch_placement)
     if _begin_diag_session is not None:
         hint = str(meta.get("id") or meta.get("filename") or path.stem)
         _diag_session = _begin_diag_session(
@@ -1824,6 +2337,9 @@ def _start_server_process(
     reader = proc.stdout
     assert reader is not None
     thread = threading.Thread(target=_log_reader, args=(reader,), daemon=True)
+    launch_tensor_split = (
+        command_plan.tensor_split if has_tensor_split else tensor_split
+    )
     fingerprint = reuse_fingerprint(
         path=path,
         ctx=ctx,
@@ -1833,7 +2349,7 @@ def _start_server_process(
             "endpoints": [str(d.get("endpoint") or "") for d in snapshot],
             "device_ids": [str(d.get("id") or "") for d in snapshot],
         },
-        tensor_split=tensor_split,
+        tensor_split=launch_tensor_split,
         actual=None,
     )
     with _lock:
@@ -1853,7 +2369,7 @@ def _start_server_process(
         }
         _placement = launch_placement
         _actual_allocation = None
-        _tensor_split = tensor_split
+        _tensor_split = launch_tensor_split
         _rpc_used = launch_rpc
         _schedule_mode = schedule_mode
         _launch_membership = dict(membership) if membership else None
@@ -1875,12 +2391,16 @@ def _start_server_process(
             pass
 
 
-def _qualify_loaded_workers(membership: dict | None) -> None:
-    """Promote the jointly probed launch endpoints after a healthy load.
+def _qualify_loaded_workers(
+    membership: dict | None,
+    *,
+    placement: dict | None = None,
+) -> None:
+    """Promote the actually placed launch endpoints after a healthy load.
 
-    A per-peer probe is diagnostic only, but a successful coordinator load is
-    the explicit joint/serving gate. Keep this transition centralized so the
-    watchdog and smoke harness see the same membership decision.
+    A per-peer probe is diagnostic only, and membership alone is not enough
+    either: only endpoints present in the launched placement and confirmed by
+    runtime placement evidence become active inference members.
     """
     if not membership:
         return
@@ -1889,10 +2409,18 @@ def _qualify_loaded_workers(membership: dict | None) -> None:
     except ImportError:
         return
     endpoints: list[str] = []
-    for raw in membership.get("endpoints") or []:
-        endpoint = str(raw or "").strip()
-        if endpoint and endpoint not in endpoints:
-            endpoints.append(endpoint)
+    if isinstance(placement, dict):
+        for row in (placement.get("predicted_devices") or placement.get("devices") or []):
+            if not isinstance(row, dict):
+                continue
+            endpoint = str(row.get("endpoint") or "").strip()
+            if endpoint and endpoint not in endpoints:
+                endpoints.append(endpoint)
+    if not endpoints:
+        for raw in membership.get("endpoints") or []:
+            endpoint = str(raw or "").strip()
+            if endpoint and endpoint not in endpoints:
+                endpoints.append(endpoint)
     for endpoint in endpoints:
         try:
             row = worker_states.get_worker(endpoint)
@@ -1915,6 +2443,21 @@ def _qualify_loaded_workers(membership: dict | None) -> None:
             # Keep load successful even if a diagnostic membership store is
             # unavailable; health and inference remain authoritative.
             continue
+    # Workers that were active in an earlier deployment but are not part of
+    # the frozen launch membership go back to standby (still individually
+    # verified, no longer counted as inference members).
+    launched = {normalize_endpoint(ep) for ep in endpoints}
+    for existing in worker_states.snapshot():
+        ep = str(existing.get("endpoint") or "")
+        if not ep:
+            continue
+        if normalize_endpoint(ep) in launched:
+            continue
+        if existing.get("inference_member") or existing.get("serving"):
+            try:
+                worker_states.standby(ep, name=existing.get("name"), detail="standby: not in active launch membership")
+            except (ValueError, RuntimeError):
+                continue
 
 
 def prepare_launch_plan(
@@ -2002,6 +2545,14 @@ def prepare_launch_plan(
     )
     if override and len(predicted_before_override) == len(override.split(",")):
         parts = [int(part) for part in override.split(",")]
+        expected_layers = int(placement.get("n_layers") or 0)
+        if expected_layers and sum(parts) != expected_layers:
+            # A pinned diagnostic split is model-specific; never apply it to
+            # a model with a different actual layer count (this caused
+            # stories15M to be planned as 41 layers instead of 6).
+            override = None
+    if override and len(predicted_before_override) == len(override.split(",")):
+        parts = [int(part) for part in override.split(",")]
         cursor = 0
         updated_rows: list[dict[str, Any]] = []
         for row, layers in zip(predicted_before_override, parts):
@@ -2036,7 +2587,7 @@ def prepare_launch_plan(
         tensor_split=tensor_split,
         actual=None,
     )
-    return {
+    plan_result: dict[str, Any] = {
         "profile": profile_name,
         "membership": membership,
         "placement": placement,
@@ -2049,6 +2600,29 @@ def prepare_launch_plan(
         "mode": mode,
         "ctx": ctx,
     }
+    # Mandatory GGUF-aware admission before this candidate can displace a
+    # healthy server.  Missing placeholder paths are tolerated only so legacy
+    # structural tests keep working; real resolved model files always fail
+    # closed on malformed/capacity-invalid metadata.
+    try:
+        admission = _validate_plan_admission(
+            plan_result,
+            path=path,
+            ctx=ctx,
+            meta=meta,
+            phone_hosts=phone_hosts,
+            allow_missing_model=not Path(path).is_file(),
+        )
+    except _memory_admission.AdmissionError as exc:
+        _record_admission_evidence(exc.as_dict())
+        raise
+    plan_result["admission"] = admission
+    if isinstance(placement, dict):
+        placement = dict(placement)
+        placement["admission"] = admission
+        plan_result["placement"] = placement
+    _record_admission_evidence(admission)
+    return plan_result
 
 
 def _identified_load_failure(
@@ -2166,6 +2740,40 @@ def load_model(
     _refresh_rpc_cb = refresh_rpc
     _joint_list_devices_cb = joint_list_devices
 
+    def _record_failed_admission(exc: _memory_admission.AdmissionError) -> None:
+        global _error
+        with _lock:
+            _error = str(exc)
+        _record_admission_evidence(exc.as_dict())
+        with _deployment_lock:
+            _deployment["last_error"] = str(exc)
+            _deployment["last_failure_at"] = time.time()
+
+    def _admit_plan(candidate_plan: dict[str, Any]) -> None:
+        candidate_path = Path(candidate_plan.get("path") or path)
+        if not (
+            candidate_path.is_file()
+            or _plan_has_explicit_model_sizes(candidate_plan)
+        ):
+            return
+        try:
+            admission = _validate_plan_admission(
+                candidate_plan,
+                path=candidate_path,
+                ctx=ctx,
+                meta=candidate_plan.get("meta") or meta,
+                phone_hosts=phone_hosts,
+                allow_missing_model=True,
+            )
+        except _memory_admission.AdmissionError as exc:
+            _record_failed_admission(exc)
+            raise
+        candidate_plan["admission"] = admission
+        candidate_placement = candidate_plan.get("placement")
+        if isinstance(candidate_placement, dict):
+            candidate_placement["admission"] = admission
+        _record_admission_evidence(admission)
+
     # Validate the candidate before touching a healthy server.
     try:
         plan = prepare_launch_plan(
@@ -2179,6 +2787,11 @@ def load_model(
             joint_list_devices=joint_list_devices,
             profile=profile,
         )
+    except _memory_admission.AdmissionError as exc:
+        # Capacity/GGUF admission failures are deterministic; fail fast with a
+        # structured error instead of waiting on health or worker recovery.
+        _record_failed_admission(exc)
+        raise
     except Exception as exc:
         # Preserve the working server when the new candidate cannot be validated.
         recovery_error = _attempt_load_time_recovery(
@@ -2189,6 +2802,7 @@ def load_model(
         if recovery_error is not None:
             raise recovery_error from exc
         raise
+    _admit_plan(plan)
 
     with _lock:
         running = _proc is not None and _proc.poll() is None
@@ -2225,9 +2839,13 @@ def load_model(
                     joint_list_devices=joint_list_devices,
                     profile=profile,
                 )
+            except _memory_admission.AdmissionError as exc:
+                _record_failed_admission(exc)
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_error = str(exc)
                 break
+            _admit_plan(plan)
 
         membership = plan["membership"]
         placement = plan["placement"]
@@ -2248,7 +2866,12 @@ def load_model(
                 mode,
                 devices,
                 membership=membership,
+                phone_hosts=phone_hosts,
             )
+        except _memory_admission.AdmissionError as exc:
+            _record_failed_admission(exc)
+            _cleanup_incomplete_process()
+            raise
         except (OSError, ValueError) as exc:
             last_error = str(exc)
             _cleanup_incomplete_process()
@@ -2261,15 +2884,18 @@ def load_model(
         if _poll_health(per_attempt_timeout):
             _reset_deployment_healthy()
             refresh_actual_allocation()
-            _qualify_loaded_workers(membership)
+            # runtime_process_allocation() takes _lock internally, so it must
+            # never be called from inside a _lock critical section.
             with _lock:
-                if _actual_allocation is None:
-                    runtime_actual = runtime_process_allocation(
-                        _proc.pid if _proc is not None else None,
-                        placement,
-                    )
-                    if runtime_actual is not None:
-                        _actual_allocation = runtime_actual
+                runtime_pid = _proc.pid if _proc is not None else None
+                need_runtime_allocation = _actual_allocation is None and runtime_pid is not None
+            if need_runtime_allocation:
+                runtime_actual = runtime_process_allocation(runtime_pid, placement)
+                if runtime_actual is not None:
+                    with _lock:
+                        if _actual_allocation is None:
+                            _actual_allocation = runtime_actual
+            with _lock:
                 if _actual_allocation is None:
                     # Newer llama.cpp builds may omit per-layer allocation
                     # lines while still proving a successful model load. A
@@ -2293,6 +2919,17 @@ def load_model(
                     }
                 if _loaded is not None:
                     _loaded["actual_placement"] = actual_placement_fingerprint(_actual_allocation)
+                actual_for_qualification = dict(_actual_allocation) if _actual_allocation else None
+            match_for_qualification = placement_match(placement, actual_for_qualification)
+            verification_for_qualification = placement_verification(
+                actual_for_qualification, match_for_qualification
+            )
+            if (
+                actual_for_qualification is not None
+                and match_for_qualification is True
+                and verification_for_qualification == "runtime_verified"
+            ):
+                _qualify_loaded_workers(membership, placement=placement)
             _persist_coordinator_state()
             if _record_run is not None:
                 try:
@@ -2361,6 +2998,7 @@ def status_dict() -> dict:
         tensor_split = _tensor_split
         schedule_mode = _schedule_mode
         error = _error
+        admission = dict(_admission_evidence) if _admission_evidence else None
         log_tail = list(_log_lines[-24:])
         allocation_log = list(_allocation_lines[-24:])
         download = _model_manager.status()
@@ -2378,6 +3016,7 @@ def status_dict() -> dict:
                 "excluded": placement.get("excluded"),
                 "estimated_time_ms": placement.get("estimated_time_ms"),
                 "n_layers": placement.get("n_layers"),
+                "admission": placement.get("admission"),
             }
         try:
             binary = str(_server_binary())
@@ -2408,7 +3047,30 @@ def status_dict() -> dict:
             # Best-effort: Windows listener PID is owned by dashboard elsewhere.
             pid = None
 
+    persisted_loaded = deepcopy(loaded) if loaded else None
+    persisted_stale = bool(persisted_loaded) and not alive
+    if persisted_stale:
+        # A persisted snapshot is useful for recovery diagnostics, but must
+        # not be presented as an active model after its coordinator is gone.
+        loaded = None
+        placement = None
+        actual = None
+        membership = None
+        tensor_split = None
+        rpc = None
+        schedule_mode = None
     model_name = _model_label(loaded, (loaded or {}).get("path", "") if loaded else "")
+    # A live, healthy coordinator with verified runtime placement is the
+    # authoritative truth. Do not let an earlier failed recovery attempt keep
+    # the deployment circuit open and quarantine its own serving workers.
+    if (
+        alive
+        and healthy
+        and ready
+        and match is True
+        and verification == "runtime_verified"
+    ):
+        _reset_deployment_healthy()
     deployment = deployment_status()
     restart = restart_plan()
     import recovery
@@ -2427,10 +3089,16 @@ def status_dict() -> dict:
         "orphan": orphan,
         "pid": pid,
         "persisted_pid": persisted_pid,
-        "state_source": "live_process" if pid is not None else ("persisted_snapshot" if loaded else "none"),
+        "state_source": (
+            "live_process" if pid is not None
+            else "persisted_snapshot_stale" if persisted_stale
+            else "persisted_snapshot" if loaded
+            else "none"
+        ),
         # UI expects a string id/name for chat + status line.
         "model": model_name or None,
         "model_info": loaded,
+        "persisted_model_info": persisted_loaded if persisted_stale else None,
         "profile": (loaded or {}).get("profile") or (membership or {}).get("profile"),
         "membership": membership,
         "rpc": rpc,
@@ -2442,6 +3110,7 @@ def status_dict() -> dict:
         "actual_allocation": actual,
         "placement_match": match,
         "placement_verification": verification,
+        "admission": admission,
         "error": error,
         "log_tail": log_tail,
         "allocation_log": allocation_log,

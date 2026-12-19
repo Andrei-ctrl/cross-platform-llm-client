@@ -61,6 +61,11 @@ lib/firebase_options.dart
 *.secret
 secrets/
 
+# Local agent transcripts / test artifacts
+.ai-work/reports/opencode-*.jsonl
+cluster-dashboard/data/
+tools/.stage_a_plus_sustained_test_output/
+
 # iOS
 /ios/Pods/
 /ios/.symlinks/

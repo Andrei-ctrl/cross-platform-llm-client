@@ -74,6 +74,16 @@ class AppConstants {
   static const String keyServerAllowNetwork = 'server_allow_network';
   static const String keyClusterEnabled = 'cluster_enabled';
   static const String keyClusterWorkers = 'cluster_workers';
+
+  /// Optional dashboard base URL for worker registration/telemetry (for
+  /// example a LAN `http://192.168.1.5:8081` or Tailscale dashboard URL).
+  /// Used only for telemetry; never used as an inference RPC endpoint.
+  static const String keyClusterDashboardUrl = 'cluster_dashboard_url';
+
+  /// Optional dashboard registration token for the worker registry API. If
+  /// empty, the dashboard issues one on first registration and the app stores
+  /// the issued token here for later heartbeats/metrics/unregister.
+  static const String keyClusterDashboardToken = 'cluster_dashboard_token';
   static const String keyImageSteps = 'image_steps';
   static const String keyImageGenForceCpu = 'image_gen_force_cpu';
   static const String keyImageGenBackend = 'image_gen_backend';

@@ -31,6 +31,22 @@ class SystemdTemplateTests(unittest.TestCase):
         self.assertIn("PartOf=compute-kombinat.target", dashboard)
         self.assertIn("PartOf=compute-kombinat.target", rpc)
 
+    def test_services_have_basic_systemd_sandboxing(self):
+        for name in ("compute-kombinat-rpc.service", "compute-kombinat-dashboard.service"):
+            text = self.read(name)
+            self.assertIn("PrivateTmp=true", text)
+            self.assertIn("ProtectSystem=full", text)
+            self.assertIn("ProtectHome=true", text)
+            self.assertIn("ReadWritePaths=/var/lib/compute-kombinat", text)
+
+    def test_rpc_binding_is_configurable_via_env(self):
+        wrapper = self.read("start-rpc.sh")
+        env_template = self.read("compute-kombinat.env.example")
+        self.assertIn('rpc_bind="${RPC_BIND:-0.0.0.0}"', wrapper)
+        self.assertIn('exec "$rpc_binary" -H "$rpc_bind"', wrapper)
+        self.assertIn("RPC_BIND=0.0.0.0", env_template)
+        self.assertIn("RPC_PORT=50053", env_template)
+
     def test_rpc_wrapper_is_explicit_and_fail_closed(self):
         text = self.read("start-rpc.sh")
         self.assertIn('set -eu', text)

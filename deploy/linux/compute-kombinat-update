@@ -11,11 +11,44 @@ SERVICE="compute-kombinat-dashboard.service"
 RPC_SERVICE="compute-kombinat-rpc.service"
 HEALTH_URL="${COMPUTE_KOMBINAT_HEALTH_URL:-}"
 HEALTH_TIMEOUT="${COMPUTE_KOMBINAT_HEALTH_TIMEOUT:-30}"
+CA_CERT="${COMPUTE_KOMBINAT_CA_CERT:-/etc/compute-kombinat/tls/compute-kombinat-ca.crt}"
 LLAMA_BUILD_DIR="${COMPUTE_KOMBINAT_LLAMA_BUILD:-/home/cursor/src/llama-b11200-vulkan/llama-b11200}"
 BIN_DIR="/opt/compute-kombinat/bin"
 ENV_FILE="/etc/compute-kombinat/compute-kombinat.env"
 SYSTEMD_SOURCE_DIR="${COMPUTE_KOMBINAT_SYSTEMD_SOURCE:-$(dirname "$SOURCE_DIR")/deploy/systemd}"
 SYSTEMD_TARGET_DIR="/etc/systemd/system"
+# Release sources must be staged and owned by root beneath this directory with
+# no group/world write permission on any path component. Override only with
+# another root-owned, non-writable release root.
+APPROVED_SOURCE_ROOT="${COMPUTE_KOMBINAT_APPROVED_SOURCE_ROOT:-/opt/compute-kombinat/releases}"
+
+STAGE_DIR=""
+MUSIC_STAGE_DIR=""
+LIST_FILE=""
+TARGET_PREVIOUS=""
+MUSIC_PREVIOUS=""
+RESOLVED_PATH=""
+SOURCE_REAL=""
+MUSIC_REAL=""
+SYSTEMD_REAL=""
+
+die() {
+  echo "$*" >&2
+  exit 1
+}
+
+cleanup_temp() {
+  if [ -n "${LIST_FILE:-}" ]; then
+    rm -f "$LIST_FILE" || true
+  fi
+  if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR" || true
+  fi
+  if [ -n "${MUSIC_STAGE_DIR:-}" ] && [ -d "$MUSIC_STAGE_DIR" ]; then
+    rm -rf "$MUSIC_STAGE_DIR" || true
+  fi
+}
+trap cleanup_temp 0
 
 if [ -z "$HEALTH_URL" ]; then
   if [ -r "$ENV_FILE" ] && grep -q '^COMPUTE_KOMBINAT_TLS_CERT=/' "$ENV_FILE"; then
@@ -30,47 +63,260 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+check_immutable_path() {
+  path="$1"
+  [ -e "$path" ] || die "missing path: $path"
+  uid="$(stat -c '%u' "$path" 2>/dev/null || true)"
+  [ "$uid" = "0" ] || die "refusing non-root-owned release path (uid ${uid:-unknown}): $path"
+  writable="$(find -P "$path" -maxdepth 0 \( -type d -o -type f \) \( -perm -002 -o -perm -020 \) -print 2>/dev/null || true)"
+  [ -z "$writable" ] || die "refusing group/world-writable release path: $path"
+}
+
+check_immutable_chain() {
+  current="$1"
+  [ -n "$current" ] || die "empty release path"
+  case "$current" in
+    /*) ;;
+    *) die "release path must be absolute and canonical: $current" ;;
+  esac
+  while :; do
+    check_immutable_path "$current"
+    if [ "$current" = "/" ]; then
+      break
+    fi
+    current="$(dirname "$current")"
+  done
+}
+
+resolve_approved_path() {
+  label="$1"
+  candidate="$2"
+  [ -e "$candidate" ] || die "$label is missing: $candidate"
+  approved_real="$(readlink -f "$APPROVED_SOURCE_ROOT" 2>/dev/null || true)" || approved_real=""
+  [ -n "$approved_real" ] && [ -d "$approved_real" ] ||
+    die "approved root-owned release root is missing: $APPROVED_SOURCE_ROOT"
+  check_immutable_chain "$approved_real"
+  resolved="$(readlink -f "$candidate" 2>/dev/null || true)" || resolved=""
+  [ -n "$resolved" ] || die "cannot resolve $label: $candidate"
+  case "$resolved" in
+    "$approved_real"/*) ;;
+    *) die "$label must resolve under approved root-owned release root $approved_real: $candidate (resolved ${resolved:-unknown})" ;;
+  esac
+  check_immutable_chain "$resolved"
+  RESOLVED_PATH="$resolved"
+}
+
+validate_symlinks() {
+  root="$1"
+  links="$(find -P "$root" -mindepth 1 -type l -print 2>/dev/null || true)"
+  if [ -z "$links" ]; then
+    return 0
+  fi
+  old_ifs="$IFS"
+  IFS='
+'
+  for link in $links; do
+    IFS="$old_ifs"
+    target="$(readlink "$link")" || die "cannot read symlink: $link"
+    case "$target" in
+      /*) die "absolute symlink is not allowed in release source: $link -> $target" ;;
+    esac
+    resolved="$(readlink -f "$link" 2>/dev/null || true)" || resolved=""
+    case "$resolved" in
+      "$root"/*) ;;
+      *) die "symlink escapes release source: $link -> ${target}${resolved:+ (resolved $resolved)}" ;;
+    esac
+    [ -f "$resolved" ] || die "symlink target is not a regular file: $link -> $target"
+  done
+  IFS="$old_ifs"
+}
+
+validate_release_tree() {
+  tree_label="$1"
+  tree_path="$2"
+  resolve_approved_path "$tree_label" "$tree_path"
+  tree_real="$RESOLVED_PATH"
+  [ -d "$tree_real" ] || die "$tree_label must be a directory: $tree_path"
+  nonroot="$(find -P "$tree_real" -mindepth 1 ! -uid 0 -print -quit 2>/dev/null || true)"
+  [ -z "$nonroot" ] || die "$tree_label contains non-root-owned entries: $nonroot"
+  writable="$(find -P "$tree_real" -mindepth 1 \( -type d -o -type f \) \( -perm -002 -o -perm -020 \) -print -quit 2>/dev/null || true)"
+  [ -z "$writable" ] || die "$tree_label contains group/world-writable entries: $writable"
+  special="$(find -P "$tree_real" -mindepth 1 ! -type d ! -type f ! -type l -print -quit 2>/dev/null || true)"
+  [ -z "$special" ] || die "$tree_label contains unsupported special files: $special"
+  validate_symlinks "$tree_real"
+  RESOLVED_PATH="$tree_real"
+}
+
+validate_immutable_file() {
+  label="$1"
+  candidate="$2"
+  resolve_approved_path "$label" "$candidate"
+  [ -f "$RESOLVED_PATH" ] || die "$label must be a regular file: $candidate"
+}
+
+validate_artifact() {
+  artifact="$1"
+  root="$2"
+  resolved="$artifact"
+  if [ -L "$artifact" ]; then
+    target="$(readlink "$artifact")" || die "cannot read build symlink: $artifact"
+    case "$target" in
+      /*) die "absolute symlink in llama build directory: $artifact -> $target" ;;
+    esac
+    resolved="$(readlink -f "$artifact" 2>/dev/null || true)" || resolved=""
+    case "$resolved" in
+      "$root"/*) ;;
+      *) die "llama build symlink escapes build directory: $artifact -> $target" ;;
+    esac
+  fi
+  [ -f "$resolved" ] || die "llama build artifact is not a regular file: $artifact"
+  check_immutable_path "$resolved"
+}
+
+validate_llama_build() {
+  [ -e "$LLAMA_BUILD_DIR" ] || return 0
+  build_real="$(readlink -f "$LLAMA_BUILD_DIR" 2>/dev/null || true)" || build_real=""
+  [ -n "$build_real" ] && [ -d "$build_real" ] || die "llama build directory is not a directory: $LLAMA_BUILD_DIR"
+  check_immutable_chain "$build_real"
+  for binary in llama-server llama-cli; do
+    if [ -e "$build_real/$binary" ] || [ -L "$build_real/$binary" ]; then
+      validate_artifact "$build_real/$binary" "$build_real"
+    fi
+  done
+  for library in "$build_real"/*.so*; do
+    if [ -e "$library" ] || [ -L "$library" ]; then
+      validate_artifact "$library" "$build_real"
+    fi
+  done
+}
+
+validate_release_sources() {
+  validate_release_tree "dashboard source" "$SOURCE_DIR"
+  SOURCE_REAL="$RESOLVED_PATH"
+  [ -f "$SOURCE_REAL/server.py" ] || die "source dashboard is missing: $SOURCE_DIR"
+  validate_release_tree "systemd templates" "$SYSTEMD_SOURCE_DIR"
+  SYSTEMD_REAL="$RESOLVED_PATH"
+  for template in compute-kombinat.target compute-kombinat-dashboard.service compute-kombinat-rpc.service; do
+    [ -f "$SYSTEMD_REAL/$template" ] && [ ! -L "$SYSTEMD_REAL/$template" ] ||
+      die "systemd template is missing or is a symlink: $SYSTEMD_REAL/$template"
+  done
+  if [ -e "$MUSIC_SOURCE_DIR" ] || [ -L "$MUSIC_SOURCE_DIR" ]; then
+    validate_release_tree "music source" "$MUSIC_SOURCE_DIR"
+    MUSIC_REAL="$RESOLVED_PATH"
+  fi
+  validate_llama_build
+}
+
 # Keep the sudo surface narrow: the single approved updater entry point may
 # optionally apply the reviewed TLS/firewall configuration, but it never
 # accepts an arbitrary command or shell fragment.
 if [ "${1:-}" = "--secure-access" ]; then
   SECURE_SCRIPT="$(dirname "$SOURCE_DIR")/deploy/linux/configure-dashboard-secure-access"
-  if [ ! -f "$SECURE_SCRIPT" ]; then
-    echo "secure access script is missing: $SECURE_SCRIPT" >&2
-    exit 1
-  fi
-  exec sh "$SECURE_SCRIPT"
+  validate_immutable_file "secure access script" "$SECURE_SCRIPT"
+  exec sh "$RESOLVED_PATH"
 fi
 if [ "$#" -ne 0 ]; then
   echo "usage: $0 [--secure-access]" >&2
   exit 2
 fi
-if [ ! -d "$SOURCE_DIR" ] || [ ! -f "$SOURCE_DIR/server.py" ]; then
-  echo "source dashboard is missing: $SOURCE_DIR" >&2
-  exit 1
-fi
-if [ ! -d "$SYSTEMD_SOURCE_DIR" ]; then
-  echo "systemd templates are missing: $SYSTEMD_SOURCE_DIR" >&2
-  exit 1
-fi
 
-install -d -m 0750 "$BACKUP_DIR"
-if [ -d "$TARGET_DIR" ]; then
-  cp -a "$TARGET_DIR/." "$BACKUP_DIR/"
-fi
-
-install -d -o compute-kombinat -g compute-kombinat "$BIN_DIR"
-for binary in llama-server llama-cli; do
-  if [ -x "$LLAMA_BUILD_DIR/$binary" ]; then
-    cp "$LLAMA_BUILD_DIR/$binary" "$BIN_DIR/$binary"
-    chmod 0755 "$BIN_DIR/$binary"
+validate_release_sources
+command -v curl >/dev/null 2>&1 || die "curl is required for the health check"
+for managed_root in "$(dirname "$BIN_DIR")" "$(dirname "$TARGET_DIR")" "$(dirname "$MUSIC_TARGET_DIR")" "$(dirname "$(dirname "$BACKUP_DIR")")" "$(dirname "$BACKUP_DIR")"; do
+  if [ -L "$managed_root" ]; then
+    die "refusing symlink managed directory: $managed_root"
   fi
 done
-for library in "$LLAMA_BUILD_DIR"/*.so*; do
-  [ -f "$library" ] || continue
-  cp -a "$library" "$BIN_DIR/"
-done
-chown -R compute-kombinat:compute-kombinat "$BIN_DIR"
+if [ -e "$TARGET_DIR" ] || [ -L "$TARGET_DIR" ]; then
+  [ ! -L "$TARGET_DIR" ] || die "refusing symlink target directory: $TARGET_DIR"
+fi
+if [ -e "$MUSIC_TARGET_DIR" ] || [ -L "$MUSIC_TARGET_DIR" ]; then
+  [ ! -L "$MUSIC_TARGET_DIR" ] || die "refusing symlink music target directory: $MUSIC_TARGET_DIR"
+fi
+if [ -L "$ENV_FILE" ]; then
+  die "refusing symlink environment file: $ENV_FILE"
+fi
+if [ -e "$(dirname "$BACKUP_DIR")" ]; then
+  check_immutable_path "$(dirname "$BACKUP_DIR")"
+fi
+
+# Copy only release runtime files from the validated source tree.  Mutable
+# worktree state (data/, backups/, logs, caches), secrets (.env, SQLite DBs)
+# and VCS metadata are intentionally excluded from the installed payload.
+copy_release_tree() {
+  src="$1"
+  dest="$2"
+  listfile="$3"
+  (
+    cd "$src" || exit 1
+    find -P . \
+      \( -type d \( -name data -o -name backups -o -name backup -o -name __pycache__ -o -name .git -o -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o -name node_modules -o -name logs \) -prune \) -o \
+      \( -type f \( -name '.env' -o -name '.env.*' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.sqlite-*' -o -name '*.db' -o -name '*.db-*' -o -name '*.log' -o -name '*.tmp' -o -name '*.pyc' -o -name '*.pyo' -o -name '*.bak' -o -name '*~' -o -name '*.swp' -o -name '.DS_Store' \) -prune \) -o \
+      \( -type d -o -type f -o -type l \) -print
+  ) > "$listfile" || return 1
+  while IFS= read -r rel; do
+    case "$rel" in
+      "."|"./") continue ;;
+    esac
+    rel="${rel#./}"
+    [ -n "$rel" ] || continue
+    src_path="$src/$rel"
+    out_path="$dest/$rel"
+    if [ -L "$src_path" ]; then
+      link_target="$(readlink "$src_path")" || return 1
+      install -d -o root -g root -m 0755 "$(dirname "$out_path")" || return 1
+      ln -s "$link_target" "$out_path" || return 1
+    elif [ -d "$src_path" ]; then
+      install -d -o root -g root -m 0755 "$out_path" || return 1
+    elif [ -f "$src_path" ]; then
+      if [ -x "$src_path" ]; then
+        file_mode=0555
+      else
+        file_mode=0444
+      fi
+      install -d -o root -g root -m 0755 "$(dirname "$out_path")" || return 1
+      install -o root -g root -m "$file_mode" "$src_path" "$out_path" || return 1
+    else
+      echo "unsupported file type in release source: $src_path" >&2
+      return 1
+    fi
+  done < "$listfile"
+}
+
+harden_release_tree() {
+  target="$1"
+  chown -R root:root "$target" || return 1
+  find -P "$target" -type d -exec chmod 0555 {} + || return 1
+  find -P "$target" -type f -exec chmod a-w {} + || return 1
+  chmod 0555 "$target" || return 1
+}
+
+install -d -o root -g root -m 0750 "$(dirname "$BACKUP_DIR")"
+install -d -o root -g root -m 0750 "$BACKUP_DIR"
+if [ -d "$TARGET_DIR" ]; then
+  cp -a "$TARGET_DIR/." "$BACKUP_DIR/" || die "failed to back up current dashboard"
+  chown -R root:root "$BACKUP_DIR" || die "failed to set backup ownership"
+fi
+
+# Stage and copy binaries atomically from a root-owned immutable build tree.
+install -d -o root -g root -m 0755 "$(dirname "$BIN_DIR")"
+install -d -o root -g root -m 0755 "$BIN_DIR"
+if [ -e "$LLAMA_BUILD_DIR" ]; then
+  build_real="$(readlink -f "$LLAMA_BUILD_DIR")"
+  for binary in llama-server llama-cli; do
+    if [ -x "$build_real/$binary" ]; then
+      install -o root -g root -m 0555 "$build_real/$binary" "$BIN_DIR/.$binary.new.$$"
+      mv -f "$BIN_DIR/.$binary.new.$$" "$BIN_DIR/$binary"
+    fi
+  done
+  for library in "$build_real"/*.so*; do
+    if [ -f "$library" ]; then
+      base="$(basename "$library")"
+      install -o root -g root -m 0444 "$library" "$BIN_DIR/.$base.new.$$"
+      mv -f "$BIN_DIR/.$base.new.$$" "$BIN_DIR/$base"
+    fi
+  done
+fi
 
 ensure_env() {
   key="$1"
@@ -81,6 +327,10 @@ ensure_env() {
     printf '%s=%s\n' "$key" "$value" >> "$ENV_FILE"
   fi
 }
+if [ ! -d "$(dirname "$ENV_FILE")" ]; then
+  install -d -o root -g compute-kombinat -m 0750 "$(dirname "$ENV_FILE")"
+fi
+touch "$ENV_FILE"
 ensure_env LOCAL_LLAMA_SERVER "$BIN_DIR/llama-server"
 ensure_env LOCAL_LLAMA_CLI "$BIN_DIR/llama-cli"
 ensure_env LLAMA_CLI "$BIN_DIR/llama-cli"
@@ -92,56 +342,154 @@ ensure_env LAN_RPC_ENDPOINTS 192.168.1.3:50052,127.0.0.1:50053
 ensure_env RPC_ENDPOINTS 192.168.1.3:50052,127.0.0.1:50053
 ensure_env LAN_PEERS 'desktop-nbm87lt,192.168.1.3,windows;andruserver,192.168.1.14,linux;iphone-15,192.168.1.8,ios;galaxy-s10,192.168.1.17,android;galaxy-s23,192.168.1.16,android'
 chmod 0640 "$ENV_FILE"
-install -Dm644 "$SYSTEMD_SOURCE_DIR/compute-kombinat.target" "$SYSTEMD_TARGET_DIR/compute-kombinat.target"
-install -Dm644 "$SYSTEMD_SOURCE_DIR/compute-kombinat-dashboard.service" "$SYSTEMD_TARGET_DIR/compute-kombinat-dashboard.service"
-install -Dm644 "$SYSTEMD_SOURCE_DIR/compute-kombinat-rpc.service" "$SYSTEMD_TARGET_DIR/compute-kombinat-rpc.service"
+chown root:compute-kombinat "$ENV_FILE" 2>/dev/null || true
+install -D -o root -g root -m 0644 "$SYSTEMD_REAL/compute-kombinat.target" "$SYSTEMD_TARGET_DIR/compute-kombinat.target"
+install -D -o root -g root -m 0644 "$SYSTEMD_REAL/compute-kombinat-dashboard.service" "$SYSTEMD_TARGET_DIR/compute-kombinat-dashboard.service"
+install -D -o root -g root -m 0644 "$SYSTEMD_REAL/compute-kombinat-rpc.service" "$SYSTEMD_TARGET_DIR/compute-kombinat-rpc.service"
 systemctl daemon-reload
 systemctl enable compute-kombinat.target >/dev/null
-rollback() {
-  rm -rf "$TARGET_DIR"
-  install -d -o compute-kombinat -g compute-kombinat "$TARGET_DIR"
-  if [ -f "$BACKUP_DIR/server.py" ]; then
-    cp -a "$BACKUP_DIR/." "$TARGET_DIR/"
+
+install -d -o root -g root -m 0755 "$(dirname "$TARGET_DIR")"
+STAGE_DIR="$(mktemp -d "$(dirname "$TARGET_DIR")/.cluster-dashboard.stage.XXXXXX")"
+LIST_FILE="$(mktemp)"
+chown root:root "$STAGE_DIR"
+chmod 0700 "$STAGE_DIR"
+if ! copy_release_tree "$SOURCE_REAL" "$STAGE_DIR" "$LIST_FILE"; then
+  die "failed to stage dashboard release from $SOURCE_REAL"
+fi
+[ -f "$STAGE_DIR/server.py" ] || die "staged dashboard release is missing server.py"
+if ! harden_release_tree "$STAGE_DIR"; then
+  die "failed to harden staged dashboard release"
+fi
+
+if [ -n "$MUSIC_REAL" ]; then
+  MUSIC_STAGE_DIR="$(mktemp -d "$(dirname "$MUSIC_TARGET_DIR")/.music.stage.XXXXXX")"
+  chown root:root "$MUSIC_STAGE_DIR"
+  chmod 0700 "$MUSIC_STAGE_DIR"
+  if ! copy_release_tree "$MUSIC_REAL" "$MUSIC_STAGE_DIR" "$LIST_FILE"; then
+    die "failed to stage music release from $MUSIC_REAL"
   fi
-  chown -R compute-kombinat:compute-kombinat "$TARGET_DIR"
+  if ! harden_release_tree "$MUSIC_STAGE_DIR"; then
+    die "failed to harden staged music release"
+  fi
+fi
+
+swap_staged_tree() {
+  new_dir="$1"
+  target_dir="$2"
+  previous="${target_dir}.previous.$$"
+  rm -rf "$previous"
+  if [ -e "$target_dir" ]; then
+    mv "$target_dir" "$previous" || return 1
+  else
+    previous=""
+  fi
+  if ! mv "$new_dir" "$target_dir"; then
+    if [ -n "$previous" ] && [ -e "$previous" ]; then
+      mv "$previous" "$target_dir" || true
+    fi
+    return 1
+  fi
+  SWAP_PREVIOUS="$previous"
+  return 0
+}
+
+rollback() {
+  if [ -n "${TARGET_PREVIOUS:-}" ] && [ -d "$TARGET_PREVIOUS" ]; then
+    rm -rf "$TARGET_DIR" || true
+    if mv "$TARGET_PREVIOUS" "$TARGET_DIR"; then
+      TARGET_PREVIOUS=""
+    fi
+  else
+    rm -rf "$TARGET_DIR" || true
+    install -d -o root -g root -m 0755 "$TARGET_DIR" || true
+    if [ -f "$BACKUP_DIR/server.py" ]; then
+      cp -a "$BACKUP_DIR/." "$TARGET_DIR/" || true
+    fi
+  fi
+  if [ -d "$TARGET_DIR" ]; then
+    chown -R root:root "$TARGET_DIR" 2>/dev/null || true
+    find -P "$TARGET_DIR" -type d -exec chmod 0555 {} + 2>/dev/null || true
+    find -P "$TARGET_DIR" -type f -exec chmod a-w {} + 2>/dev/null || true
+  fi
+  if [ -n "${MUSIC_PREVIOUS:-}" ] && [ -d "$MUSIC_PREVIOUS" ]; then
+    rm -rf "$MUSIC_TARGET_DIR" || true
+    if mv "$MUSIC_PREVIOUS" "$MUSIC_TARGET_DIR"; then
+      MUSIC_PREVIOUS=""
+    fi
+  fi
   systemctl restart "$SERVICE" || true
 }
 
-if ! cp -a "$SOURCE_DIR/." "$TARGET_DIR" ||
-   ! install -d -o compute-kombinat -g compute-kombinat "$MUSIC_TARGET_DIR" ||
-   ! { [ ! -d "$MUSIC_SOURCE_DIR" ] || cp -a "$MUSIC_SOURCE_DIR/." "$MUSIC_TARGET_DIR"; } ||
-   ! chown -R compute-kombinat:compute-kombinat "$TARGET_DIR" ||
-   ! chown -R compute-kombinat:compute-kombinat "$MUSIC_TARGET_DIR" ||
-   ! systemctl restart compute-kombinat.target; then
+if [ -n "$MUSIC_STAGE_DIR" ]; then
+  if ! swap_staged_tree "$MUSIC_STAGE_DIR" "$MUSIC_TARGET_DIR"; then
+    rollback
+    echo "music update failed, restored backup: $BACKUP_DIR" >&2
+    exit 1
+  fi
+  MUSIC_STAGE_DIR=""
+  MUSIC_PREVIOUS="$SWAP_PREVIOUS"
+fi
+if ! swap_staged_tree "$STAGE_DIR" "$TARGET_DIR"; then
+  rollback
+  echo "dashboard update failed, restored backup: $BACKUP_DIR" >&2
+  exit 1
+fi
+STAGE_DIR=""
+TARGET_PREVIOUS="$SWAP_PREVIOUS"
+
+if ! systemctl restart compute-kombinat.target; then
   rollback
   echo "dashboard update failed, restored backup: $BACKUP_DIR" >&2
   exit 1
 fi
 sleep 2
-HEALTH_CURL_ARGS=""
-case "$HEALTH_URL" in
-  https://*) HEALTH_CURL_ARGS="--insecure" ;;
-esac
+
 health_token=""
 if [ -r "$ENV_FILE" ]; then
   health_token="$(sed -n 's/^COMPUTE_KOMBINAT_AUTH_TOKEN=//p' "$ENV_FILE" | head -n 1)"
 fi
 if [ -n "$health_token" ]; then
-  if ! curl $HEALTH_CURL_ARGS --header "Authorization: Bearer $health_token" --fail --silent --show-error --max-time "$HEALTH_TIMEOUT" "$HEALTH_URL" >/dev/null; then
-    health_check_failed=1
-  else
-    health_check_failed=0
-  fi
+  health_curl() {
+    curl --fail --silent --show-error --max-time "$HEALTH_TIMEOUT" \
+      --header "Authorization: Bearer $health_token" "$@" "$HEALTH_URL" >/dev/null
+  }
 else
-  if ! curl $HEALTH_CURL_ARGS --fail --silent --show-error --max-time "$HEALTH_TIMEOUT" "$HEALTH_URL" >/dev/null; then
-    health_check_failed=1
-  else
-    health_check_failed=0
-  fi
+  health_curl() {
+    curl --fail --silent --show-error --max-time "$HEALTH_TIMEOUT" "$@" "$HEALTH_URL" >/dev/null
+  }
 fi
+
+health_check_failed=0
+case "$HEALTH_URL" in
+  https://*)
+    if [ ! -s "$CA_CERT" ] || [ ! -r "$CA_CERT" ]; then
+      echo "refusing HTTPS health check without readable CA certificate: $CA_CERT" >&2
+      health_check_failed=1
+    elif ! health_curl --cacert "$CA_CERT"; then
+      health_check_failed=1
+    fi
+    ;;
+  http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*)
+    if ! health_curl; then
+      health_check_failed=1
+    fi
+    ;;
+  *)
+    echo "refusing health check outside loopback without verified HTTPS: $HEALTH_URL" >&2
+    health_check_failed=1
+    ;;
+esac
 if [ "$health_check_failed" -ne 0 ]; then
   rollback
   echo "dashboard health check failed, restored backup: $BACKUP_DIR" >&2
   exit 1
+fi
+
+if [ -n "$TARGET_PREVIOUS" ] && [ -d "$TARGET_PREVIOUS" ]; then
+  rm -rf "$TARGET_PREVIOUS" || true
+fi
+if [ -n "$MUSIC_PREVIOUS" ] && [ -d "$MUSIC_PREVIOUS" ]; then
+  rm -rf "$MUSIC_PREVIOUS" || true
 fi
 echo "compute-kombinat update applied and healthy"

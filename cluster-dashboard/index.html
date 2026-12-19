@@ -93,6 +93,14 @@
 .radio-room .chat-form{display:flex;gap:7px;flex-wrap:wrap}
 .radio-room .chat-form input[type=text]{flex:1;min-width:160px;padding:10px 9px;background:#13180f;color:var(--cream);border:2px solid #806439;font:inherit}
 .diag-probe{font-size:11px;color:#c8c2a0;margin-bottom:10px;line-height:1.5}
+.lifecycle-box{border:1px solid #5e5238;background:#22261a;padding:10px;margin-top:12px}
+.lifecycle-box .subline{margin-bottom:8px}
+.lifecycle-meta{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:10px;color:var(--muted);margin-bottom:7px}
+.lifecycle-meta b{color:var(--cream);font-weight:normal;overflow-wrap:anywhere}
+.lifecycle-box .bar{margin:6px 0 8px}
+.lifecycle-box .btn{width:100%}
+.lifecycle-box .notice{margin-top:8px}
+.bench-run{margin-top:12px}
 @media(max-width:900px){.live-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.bench-grid{grid-template-columns:1fr}}
 @media(max-width:550px){.live-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.nav button{padding:6px 8px;font-size:9px}}
 
@@ -141,7 +149,7 @@
 </section>
 
 <div class="ops-strip" role="group" aria-label="Cluster actions">
-  <button class="btn" id="btnBenchmark" type="button" title="Benchmark API not wired">Benchmark</button>
+  <button class="btn" id="btnBenchmark" type="button" title="Start benchmark via /api/benchmark/start">Benchmark</button>
   <button class="btn" id="btnRebalance" type="button">Rebalance</button>
   <button class="btn" id="btnRecovery" type="button" title="Recovery API not wired">Recovery</button>
   <button class="btn" id="btnLogs" type="button">Logs</button>
@@ -156,11 +164,11 @@
   <section class="panel monitor-card freshness-card"><div class="panel-title"><h2>TELEMETRY &amp; PLACEMENT EVIDENCE</h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="freshness-grid"><div><small>SNAPSHOT AGE</small><b id="snapshotAge" class="freshness-value">Unknown</b></div><div><small>REFRESH STATE</small><b id="refreshState" class="freshness-value">Unknown</b></div><div><small>PLACEMENT EVIDENCE</small><b id="placementEvidence" class="freshness-value"><span class="evidence-pill unavailable">UNAVAILABLE</span></b></div></div><p class="freshness-detail" id="telemetryNote">Waiting for telemetry freshness metadata.</p></div></section>
 </section>
 <div class="main"><section class="panel"><div class="panel-title"><h2><span data-icon="gear"></span><span data-pixel="MACHINES OF THE COLLECTIVE">MACHINES OF THE COLLECTIVE</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="subline"><span>BRIGADE 01 / NODE REGISTRY</span><span class="status" id="meshStatus">MESH ONLINE</span></div><table class="machine-table"><thead><tr><th>MACHINE</th><th>MEMORY / RAM</th><th>ACCELERATOR</th><th>TAILNET / RPC</th></tr></thead><tbody id="machineRows"></tbody></table><div class="table-foot"><span>■ TAILSCALE PEERS &nbsp; / &nbsp; RPC WORKERS</span><span id="workerCount">4 / 5 READY</span></div></div></section>
-<section class="panel"><div class="panel-title"><h2><span data-icon="helmet"></span><span data-pixel="DUTY BOARD">DUTY BOARD</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="subline"><span>SERVING · STANDBY · RESERVE</span><span class="status wait" id="dutyStamp">WATCHDOG</span></div><div id="dutyBoard" class="workers"></div><div class="notice" id="opsNote">Operations view. Deploy models in Model Factory. Rates appear when the benchmark API publishes them.</div></div></section></div>
+<section class="panel"><div class="panel-title"><h2><span data-icon="helmet"></span><span data-pixel="DUTY BOARD">DUTY BOARD</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="subline"><span>SERVING · STANDBY · CANDIDATE</span><span class="status wait" id="dutyStamp">WATCHDOG</span></div><div id="dutyBoard" class="workers"></div><div class="notice" id="opsNote">Operations view. Deploy models in Model Factory. Rates appear when the benchmark API publishes them.</div></div></section></div>
 </section>
 
 <section class="view" id="view-factory" data-view-panel="factory">
-<div class="main" style="grid-template-columns:1fr"><section class="panel"><div class="panel-title"><h2><span data-icon="star"></span><span data-pixel="MODEL FACTORY">MODEL FACTORY</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="deploy-head"><span data-icon="server"></span><div><b>llama.cpp RPC cluster</b><small id="serveLabel">PORT 8080 / STANDBY</small></div></div><label class="field-label" for="model">01 / SELECT MODEL</label><select class="select" id="model"><option value="14">Qwen2.5 14B Instruct · Q4_K_M</option></select><div class="mini-grid"><div class="mini"><small>FREE RAM<br>READY NODES</small><b id="readyRam">—</b></div><div class="mini"><small>MODEL FILE<br>ESTIMATE</small><b id="modelSize">—</b></div><div class="mini"><small>ALLOCATED<br>LAYERS</small><b id="allocated">0 / 48</b></div></div><div class="scheduler"><span class="field-label">02 / ADAPTIVE LAYER SCHEDULER</span><div class="schedule-row"><label><input id="auto" type="checkbox" checked> Auto-distribute</label><select id="strategy" aria-label="Scheduling strategy"><option value="fastest">Fastest</option><option value="balanced">Balanced</option><option value="max_capacity">Max capacity</option><option value="all_workers">All workers</option></select><button id="optimize" class="btn small">Optimize</button></div></div><div class="workers" id="chips"></div><div class="actions"><button id="deploy" class="btn red">▴ DEPLOY ACROSS CLUSTER</button><button id="unload" class="btn gold" disabled>■ UNLOAD</button><button id="check" class="btn">CHECK DEVICES</button><button id="scan" class="btn">SCAN TAILNET</button></div><div class="notice" id="notice" role="status" aria-live="polite">Standby. Choose a model and optimize distribution.</div></div></section></div>
+<div class="main" style="grid-template-columns:1fr"><section class="panel"><div class="panel-title"><h2><span data-icon="star"></span><span data-pixel="MODEL FACTORY">MODEL FACTORY</span></h2><div class="stripes" aria-hidden="true"></div></div><div class="inner"><div class="deploy-head"><span data-icon="server"></span><div><b>llama.cpp RPC cluster</b><small id="serveLabel">PORT 8080 / STANDBY</small></div></div><label class="field-label" for="model">01 / SELECT MODEL</label><select class="select" id="model"><option value="14">Qwen2.5 14B Instruct · Q4_K_M</option></select><div class="mini-grid"><div class="mini"><small>FREE RAM<br>READY NODES</small><b id="readyRam">—</b></div><div class="mini"><small>MODEL FILE<br>ESTIMATE</small><b id="modelSize">—</b></div><div class="mini"><small>ALLOCATED<br>LAYERS</small><b id="allocated">0 / 48</b></div></div><div class="scheduler"><span class="field-label">02 / ADAPTIVE LAYER SCHEDULER</span><div class="schedule-row"><label><input id="auto" type="checkbox" checked> Auto-distribute</label><select id="strategy" aria-label="Scheduling strategy"><option value="fastest">Fastest</option><option value="balanced">Balanced</option><option value="max_capacity">Max capacity</option><option value="all_workers">All workers</option></select><button id="optimize" class="btn small">Optimize</button></div></div><div class="workers" id="chips"></div><div class="actions"><button id="deploy" class="btn red">▴ DEPLOY ACROSS CLUSTER</button><button id="unload" class="btn gold" disabled>■ UNLOAD</button><button id="check" class="btn">CHECK DEVICES</button><button id="scan" class="btn">SCAN TAILNET</button></div><div class="notice" id="notice" role="status" aria-live="polite">Standby. Choose a model and optimize distribution.</div><div class="lifecycle-box" id="lifecycleBox"><div class="subline"><span>LOAD LIFECYCLE</span><span class="status wait" id="lifecycleStage">IDLE</span></div><div class="lifecycle-meta"><span>Model · <b id="lifecycleModel">—</b></span><span>Elapsed · <b id="lifecycleElapsed">—</b></span><span>Updated · <b id="lifecycleUpdated">—</b></span></div><div id="lifecycleBar" class="lifecycle-bar" aria-hidden="true"></div><div class="notice warn" id="lifecycleError" role="alert" hidden></div><button class="btn red" id="cancelLoad" type="button" disabled>▴ CANCEL LOAD</button></div></div></section></div>
 </section>
 
 <section class="view" id="view-bench" data-view-panel="bench">
@@ -180,6 +188,8 @@
   </dl></div>
 </div>
 <div class="notice" style="margin-top:12px">Light vs sustained stay separate. Values bind when /api/state exposes <code>benchmark.light</code> / <code>benchmark.sustained</code> (or Stage A report fields).</div>
+<div class="notice bench-run" id="benchRunStatus" role="status" aria-live="polite">No benchmark run started in this session.</div>
+<button class="btn red" id="cancelBenchmark" type="button" disabled style="margin-top:8px">■ CANCEL BENCHMARK</button>
 <div class="subline" style="margin-top:14px"><span>LAYER / WEIGHT SHARE</span><span id="benchAllocNote">—</span></div>
 <div id="loads"></div>
 </div></section>
@@ -227,6 +237,12 @@ let jobBusy=false;
 let loadedName='';
 let chatBusy=false;
 const chat=[];
+const LIFECYCLE_STAGES=['QUEUED','VALIDATING_MODEL','CHECKING_RESOURCES','PLANNING_ALLOCATION','CONNECTING_WORKERS','ALLOCATING_BUFFERS','TRANSFERRING_WEIGHTS','INITIALIZING_CONTEXT','VERIFYING_PLACEMENT','RUNNING_CANARY','READY','FAILED','CANCELLED'];
+const LIFECYCLE_LOADING_STAGES=LIFECYCLE_STAGES.slice(0,10);
+let lifecycleLocalStart=0;
+let benchmarkStatus=null;
+let benchmarkTimer=null;
+let benchmarkPolling=false;
 
 function log(msg,kind=''){
   const e=document.createElement('div');
@@ -287,29 +303,180 @@ function pickGguf(data){
   return gguf.find(m=>m.id===id)||gguf.find(m=>m.name===(data.llama||{}).model)||gguf[0]||null;
 }
 
-function findWatch(data, machine){
-  const rows=data.workers_status||[];
-  const name=String(machine.name||'').toLowerCase();
-  const ip=String(machine.ip||'');
-  let hit=rows.find(w=>String(w.name||'').toLowerCase()===name);
-  if(hit) return hit;
-  hit=rows.find(w=>String(w.endpoint||'').includes(ip)&&ip);
-  if(hit) return hit;
-  return rows.find(w=>String(w.name||'').toLowerCase().includes(name)||name.includes(String(w.name||'').toLowerCase()))||null;
-}
-
-function servingEndpoints(data){
-  const llama=data.llama||{};
-  const eps=new Set();
-  const add=(s)=>{String(s||'').split(',').map(x=>x.trim()).filter(Boolean).forEach(x=>eps.add(x));};
-  add(llama.rpc);
-  const placement=llama.placement||llama.predicted||{};
-  for(const d of (placement.devices||placement.predicted_devices||[])){
-    if(d&&d.endpoint) eps.add(String(d.endpoint));
+function normText(value){return String(value==null?'':value).trim().toLowerCase();}
+function normEndpoint(value){return normText(value);}
+function endpointHost(endpoint){
+  const ep=normEndpoint(endpoint);
+  if(!ep) return '';
+  if(ep.startsWith('[')){
+    const close=ep.indexOf(']');
+    return close>0?ep.slice(1,close):'';
   }
-  const plan=data.schedule_plan||{};
-  if(llama.running){
-    for(const d of (plan.devices||[])){if(d&&d.endpoint) eps.add(String(d.endpoint));}
+  const idx=ep.lastIndexOf(':');
+  return idx>0?ep.slice(0,idx):ep;
+}
+function machineEndpointValues(machine){
+  const out=[];
+  const add=(value)=>{
+    if(value==null||value==='') return;
+    if(Array.isArray(value)){value.forEach(add);return;}
+    const ep=normEndpoint(value);
+    if(ep&&!out.includes(ep)) out.push(ep);
+  };
+  if(machine){
+    add(machine.endpoint);
+    add(machine.rpc_endpoint);
+    add(machine.lan_endpoint);
+    add(machine.tailscale_endpoint);
+    add(machine.endpoints);
+  }
+  return out;
+}
+function machineHostValues(machine){
+  const out=new Set();
+  const add=(value)=>{
+    if(value==null||value==='') return;
+    if(Array.isArray(value)){value.forEach(add);return;}
+    const text=normText(value);
+    if(!text) return;
+    const host=endpointHost(text);
+    if(host) out.add(host);
+    out.add(text);
+  };
+  if(machine){
+    add(machine.ip);
+    add(machine.lan_ip);
+    add(machine.tailscale_ip);
+    add(machine.host);
+    add(machine.hostname);
+    for(const ep of machineEndpointValues(machine)){const host=endpointHost(ep);if(host) out.add(host);}
+  }
+  return out;
+}
+function machineOwnsEndpoint(machine, watch, endpoint){
+  const ep=normEndpoint(endpoint);
+  if(!ep||!machine) return false;
+  if(machineEndpointValues(machine).includes(ep)) return true;
+  if(watch&&normEndpoint(watch.endpoint)===ep) return true;
+  const host=endpointHost(ep);
+  return !!(host&&machineHostValues(machine).has(host));
+}
+function machineIsOffline(machine){
+  if(!machine) return true;
+  if(machine.online===false) return true;
+  if(machine.online==null&&machine.lan_online===false&&machine.tailscale_online===false) return true;
+  return false;
+}
+function findMachineRow(rows, machine){
+  if(!Array.isArray(rows)||!machine) return null;
+  const own=machineEndpointValues(machine);
+  const hosts=machineHostValues(machine);
+  const endpointHit=rows.find(row=>{
+    if(!row) return false;
+    const ep=normEndpoint(row.endpoint);
+    if(!ep) return false;
+    if(own.includes(ep)) return true;
+    const host=endpointHost(ep);
+    return !!(host&&hosts.has(host));
+  });
+  if(endpointHit) return endpointHit;
+  const name=normText(machine.name);
+  const workerId=normText(machine.worker_id);
+  if(!name&&!workerId) return null;
+  return rows.find(row=>{
+    if(!row) return false;
+    const rowName=normText(row.name);
+    const rowWorkerId=normText(row.worker_id);
+    return !!(name&&rowName===name)||!!(workerId&&(rowWorkerId===workerId||rowName===workerId));
+  })||null;
+}
+function findWatch(data, machine){
+  return findMachineRow(Array.isArray(data&&data.workers_status)?data.workers_status:[], machine);
+}
+function findLadder(data, machine){
+  return findMachineRow(Array.isArray(data&&data.worker_ladder)?data.worker_ladder:[], machine);
+}
+function ladderRowActive(row){
+  if(!row) return false;
+  const state=String(row.state||'').toUpperCase();
+  return state==='ACTIVEWORKER'||row.serving===true||row.inference_member===true;
+}
+function activePlacementVerified(data){
+  const llama=data&&data.llama&&typeof data.llama==='object'?data.llama:{};
+  if(!llama.running) return false;
+  if(llama.orphan===true) return false;
+  if(llama.ready===false||llama.healthy===false) return false;
+  const actual=llama.actual&&typeof llama.actual==='object'?llama.actual:{};
+  const placement=llama.placement&&typeof llama.placement==='object'?llama.placement:{};
+  const verification=String(llama.placement_verification||actual.verification||placement.verification||'').trim().toLowerCase();
+  if(verification==='runtime_mismatch') return false;
+  if(llama.placement_match===false) return false;
+  return verification==='runtime_verified';
+}
+function placementDeviceRows(data){
+  const llama=data&&data.llama&&typeof data.llama==='object'?data.llama:{};
+  const rows=[];
+  const add=(list)=>{
+    for(const d of (Array.isArray(list)?list:[])){
+      if(d&&typeof d==='object') rows.push(d);
+    }
+  };
+  const placement=llama.placement&&typeof llama.placement==='object'?llama.placement:{};
+  add(placement.devices);
+  add(placement.predicted_devices);
+  add(llama.predicted&&llama.predicted.devices);
+  add(llama.membership&&llama.membership.devices);
+  return rows;
+}
+function servingEndpoints(data){
+  const eps=new Set();
+  if(!activePlacementVerified(data)) return eps;
+  const llama=data.llama||{};
+  const add=(value)=>{const ep=normEndpoint(value);if(ep)eps.add(ep);};
+  const actualLists=[
+    llama.actual_allocation&&llama.actual_allocation.devices,
+    llama.actual&&llama.actual.devices,
+  ];
+  for(const list of actualLists){
+    for(const d of (Array.isArray(list)?list:[])){
+      if(d&&d.endpoint) add(d.endpoint);
+    }
+  }
+  const actualIds=new Set();
+  const addIds=(list)=>{
+    for(const d of (Array.isArray(list)?list:[])){
+      if(typeof d==='string'&&d.trim()) actualIds.add(d.trim());
+      else if(d&&typeof d==='object'&&d.id!=null&&String(d.id).trim()) actualIds.add(String(d.id).trim());
+    }
+  };
+  addIds(llama.actual_allocation&&llama.actual_allocation.devices);
+  addIds(llama.actual&&llama.actual.devices);
+  const modelInfo=llama.model_info&&typeof llama.model_info==='object'?llama.model_info:{};
+  addIds(modelInfo.actual_placement&&modelInfo.actual_placement.device_ids);
+  if(actualIds.size){
+    for(const d of placementDeviceRows(data)){
+      if(d&&d.endpoint&&d.id!=null&&actualIds.has(String(d.id).trim())) add(d.endpoint);
+    }
+  }
+  if(!eps.size){
+    const placement=llama.placement&&typeof llama.placement==='object'?llama.placement:{};
+    const predicted=placement.predicted_devices||placement.devices||(llama.predicted&&llama.predicted.devices)||[];
+    for(const d of (Array.isArray(predicted)?predicted:[])){
+      if(d&&d.endpoint) add(d.endpoint);
+    }
+  }
+  if(!eps.size){
+    const membership=llama.membership&&typeof llama.membership==='object'?llama.membership:{};
+    for(const d of (Array.isArray(membership.devices)?membership.devices:[])){
+      if(d&&d.endpoint) add(d.endpoint);
+    }
+    for(const ep of (Array.isArray(membership.endpoints)?membership.endpoints:[])) add(ep);
+  }
+  if(!eps.size){
+    const verification=String(llama.placement_verification||(llama.actual&&llama.actual.verification)||'').trim().toLowerCase();
+    if(verification==='runtime_verified'){
+      String(llama.rpc||'').split(',').map(x=>x.trim()).filter(Boolean).forEach(add);
+    }
   }
   return eps;
 }
@@ -348,21 +515,28 @@ function renderBackendRelease(data){
 }
 
 function roleForMachine(m, data){
+  if(!m) return {label:'OFFLINE',cls:'offline'};
   const w=findWatch(data,m);
+  const ladder=findLadder(data,m);
   const state=String((w&&w.state)||'').toUpperCase();
+  const ladderState=String((ladder&&ladder.state)||'').toUpperCase();
   const llama=data.llama||{};
   const eps=servingEndpoints(data);
-  const namedHit=[...eps].some(ep=>{
-    const host=ep.split(':')[0];
-    return (m.ip&&host===m.ip)||String(w&&w.endpoint||'')===ep||String(w&&w.name||'')===m.name;
-  });
-  const share=m.layer_actual!=null?m.layer_actual:m.layer_predicted;
-  if(state==='HANDSHAKE_FAILED'||state==='FAILED') return {label:'UNVERIFIED',cls:'unverified'};
-  if(m.worker!=='up') return m.online?{label:'RPC UNAVAILABLE',cls:'discovered'}:{label:'OFFLINE',cls:'offline'};
-  if(llama.running&&(state==='COMPUTING'||namedHit||share!=null)) return {label:'SERVING',cls:'serving'};
-  if(state==='READY'||state==='RECOVERING'||m.worker==='up') return {label:'STANDBY',cls:'standby'};
-  if(state==='CONNECTING'||state==='LOADING') return {label:state,cls:'discovered'};
-  if(state==='OFFLINE'||(!m.online&&m.worker!=='up')) return {label:'OFFLINE',cls:'offline'};
+  const activeByWatch=[...eps].some(ep=>machineOwnsEndpoint(m,w,ep));
+  const ladderEndpoint=ladder&&ladderRowActive(ladder)?normEndpoint(ladder.endpoint):'';
+  const activeByLadder=!!ladderEndpoint&&[...eps].some(ep=>ep===ladderEndpoint);
+  if(machineIsOffline(m)) return {label:'OFFLINE',cls:'offline'};
+  if(llama.running&&(activeByWatch||activeByLadder)) return {label:'SERVING',cls:'serving'};
+  if(m.mobile){
+    // Reachable PrivateLM phones are discovery/telemetry candidates; they are
+    // not llama.cpp RPC placement members until a compatible RPC handshake and
+    // active placement are verified. Do not label them merely "UNVERIFIED".
+    return {label:'CANDIDATE',cls:'discovered'};
+  }
+  if(state==='HANDSHAKE_FAILED'||state==='FAILED'||state==='DEGRADED'||ladderState==='QUARANTINED') return {label:'UNVERIFIED',cls:'unverified'};
+  if(m.worker!=='up') return {label:'RPC UNAVAILABLE',cls:'discovered'};
+  if(state==='LOADING'||state==='CONNECTING') return {label:state,cls:'discovered'};
+  if(!state||state==='READY'||state==='RECOVERING'||state==='COMPUTING') return {label:'STANDBY',cls:'standby'};
   if(m.online) return {label:'DISCOVERED',cls:'discovered'};
   return {label:'UNVERIFIED',cls:'unverified'};
 }
@@ -380,6 +554,215 @@ function setView(name){
 document.querySelectorAll('.nav [data-view]').forEach(btn=>{
   btn.addEventListener('click',()=>setView(btn.dataset.view));
 });
+
+function normLifecycleStage(value){
+  if(value==null) return '';
+  let s=String(value).trim().toUpperCase().replace(/[\s-]+/g,'_');
+  const aliases={COMPLETED:'READY',COMPLETE:'READY',SUCCEEDED:'READY',SUCCESS:'READY',ERROR:'FAILED',CANCELED:'CANCELLED',LOADING:'TRANSFERRING_WEIGHTS',VERIFYING:'VERIFYING_PLACEMENT'};
+  if(aliases[s]) s=aliases[s];
+  return LIFECYCLE_STAGES.includes(s)?s:'';
+}
+function lifecycleStageFromText(text){
+  const t=String(text||'').toLowerCase();
+  if(!t) return '';
+  const rules=[
+    ['VALIDATING_MODEL',/validat|gguf|integrity|checksum/],
+    ['CHECKING_RESOURCES',/check(ing)? resource|resource check|memory check|capacity check/],
+    ['PLANNING_ALLOCATION',/planning|allocation plan|schedule plan|optimiz/],
+    ['CONNECTING_WORKERS',/connecting|connect worker|handshake|rpc worker/],
+    ['ALLOCATING_BUFFERS',/buffer|kv cache|kv allocation/],
+    ['TRANSFERRING_WEIGHTS',/transfer|weight|shard|loading model|load model/],
+    ['INITIALIZING_CONTEXT',/context|initializ/],
+    ['VERIFYING_PLACEMENT',/verif|placement/],
+    ['RUNNING_CANARY',/canary|smoke|health check|probe/],
+  ];
+  for(const [stage,re] of rules){if(re.test(t)) return stage;}
+  return '';
+}
+function lifecycleElapsedSeconds(data,job,llama,lifecycle){
+  const sources=[job,lifecycle,data&&data.lifecycle,llama];
+  for(const src of sources){
+    if(!src||typeof src!=='object') continue;
+    for(const key of ['elapsed_s','elapsed_seconds','load_elapsed_s','duration_s']){
+      if(src[key]==null||src[key]==='') continue;
+      const v=Number(src[key]);
+      if(Number.isFinite(v)&&v>=0) return v;
+    }
+  }
+  for(const src of [job,lifecycle,llama]){
+    if(!src||typeof src!=='object') continue;
+    const raw=src.started_at||src.stage_started_at;
+    if(raw==null||raw==='') continue;
+    let ms=NaN;
+    if(typeof raw==='number'&&Number.isFinite(raw)) ms=raw>1e12?raw:raw*1000;
+    else {const parsed=Date.parse(String(raw));if(Number.isFinite(parsed)) ms=parsed;}
+    if(Number.isFinite(ms)) return Math.max(0,(Date.now()-ms)/1000);
+  }
+  return null;
+}
+function inferLifecycleState(data){
+  data=data&&typeof data==='object'?data:{};
+  const job=data.job&&typeof data.job==='object'?data.job:{};
+  const llama=data.llama&&typeof data.llama==='object'?data.llama:{};
+  const lifecycle=data.lifecycle&&typeof data.lifecycle==='object'?data.lifecycle:{};
+  const deployment=llama.deployment&&typeof llama.deployment==='object'?llama.deployment:{};
+  const jobMessage=String(job.message||'');
+  const llamaError=String(llama.error||'');
+  const deployState=String(deployment.state||'').toUpperCase();
+  const deployError=String(deployment.last_error||'');
+  const jobRunning=job.running===true;
+  const explicit=normLifecycleStage(job.stage||job.lifecycle_stage||lifecycle.stage||llama.stage||llama.lifecycle_stage||deployment.phase||deployment.stage);
+  const cancelled=job.cancelled===true||job.cancel_requested===true||lifecycle.cancel_requested===true||/\bcancelled?\b/i.test(jobMessage);
+  const healthy=llama.running===true&&llama.healthy!==false&&llama.ready!==false&&llama.orphan!==true;
+  const verification=String(llama.placement_verification||(llama.actual&&llama.actual.verification)||(llama.placement&&llama.placement.verification)||'').trim().toLowerCase();
+  let stage=explicit;
+  if(!stage&&cancelled&&!jobRunning&&llama.running!==true) stage='CANCELLED';
+  else if(!stage&&jobRunning) stage=lifecycleStageFromText(jobMessage)||lifecycleStageFromText(job.phase||job.step||'')||'QUEUED';
+  else if(!stage&&job.action&&jobRunning===false&&job.ok===false&&String(job.action).includes('llama')&&!String(job.action).includes('unload')) stage='FAILED';
+  else if(!stage&&llama.running===true){
+    if(healthy){
+      if(verification==='runtime_verified'||llama.placement_match===true) stage='READY';
+      else if(verification==='runtime_mismatch'||llama.placement_match===false) stage='FAILED';
+      else stage='RUNNING_CANARY';
+    } else stage='VERIFYING_PLACEMENT';
+  }
+  else if(!stage&&(deployState==='FAILED'||(llamaError&&llama.running!==true))) stage='FAILED';
+  else if(!stage&&job.action&&jobRunning===false&&job.ok===true&&String(job.action).includes('llama')&&!String(job.action).includes('unload')&&llama.running!==false) stage='READY';
+  let error='';
+  if(stage==='FAILED'){
+    error=String((job.ok===false&&jobMessage)||deployError||llamaError||jobMessage||'Model load failed.');
+  }
+  const failure=job.failure&&typeof job.failure==='object'?job.failure:{};
+  let hint=failure.hint||failure.actionable||job.hint||job.actionable||lifecycle.hint||'';
+  if(error&&!hint) hint='Inspect the diagnostics log, free worker memory, or retry with a smaller model.';
+  let elapsed=lifecycleElapsedSeconds(data,job,llama,lifecycle);
+  const active=jobRunning||LIFECYCLE_LOADING_STAGES.includes(stage);
+  if(active){
+    if(!lifecycleLocalStart) lifecycleLocalStart=Date.now();
+    if(elapsed==null) elapsed=(Date.now()-lifecycleLocalStart)/1000;
+  } else {
+    lifecycleLocalStart=0;
+  }
+  let pct=null;
+  const rawPct=job.progress!=null?job.progress:(lifecycle.progress!=null?lifecycle.progress:null);
+  if(rawPct!=null&&rawPct!==''&&Number.isFinite(Number(rawPct))){
+    let p=Number(rawPct);
+    if(job.progress_unit==='ratio'&&p>=0&&p<=1) p*=100;
+    pct=Math.max(0,Math.min(100,p));
+  } else if(stage==='READY') pct=100;
+  else {
+    const idx=LIFECYCLE_LOADING_STAGES.indexOf(stage);
+    if(idx>=0) pct=Math.round((idx/(LIFECYCLE_LOADING_STAGES.length-1))*100);
+  }
+  const model=String(job.model||llama.model||(llama.model_info&&(llama.model_info.name||llama.model_info.id))||'');
+  const updated=job.updated_at||lifecycle.updated_at||data.updated||'';
+  return {stage:stage||'IDLE',rawStage:stage,active,error,hint,elapsed,pct,model,updated,cancelRequested:job.cancel_requested===true||lifecycle.cancel_requested===true||cancelled};
+}
+function renderLifecycle(data){
+  const stageEl=$('lifecycleStage');
+  if(!stageEl) return;
+  const state=inferLifecycleState(data||{});
+  stageEl.textContent=state.stage;
+  stageEl.className='status'+(state.stage==='READY'?'':(state.stage==='FAILED'||state.stage==='CANCELLED')?' off':' wait');
+  const modelEl=$('lifecycleModel'); if(modelEl) modelEl.textContent=state.model||'—';
+  const elapsedEl=$('lifecycleElapsed'); if(elapsedEl) elapsedEl.textContent=state.elapsed==null?'—':`${Number(state.elapsed).toFixed(1)} s`;
+  const updatedEl=$('lifecycleUpdated'); if(updatedEl) updatedEl.textContent=state.updated?String(state.updated):'—';
+  const barEl=$('lifecycleBar'); if(barEl) barEl.innerHTML=bars((state.pct==null?0:state.pct)/100,state.stage==='READY');
+  const errEl=$('lifecycleError');
+  if(errEl){
+    if(state.error){
+      errEl.hidden=false;
+      errEl.className='notice warn';
+      errEl.textContent=`${state.error}${state.hint?' · '+state.hint:''}`;
+    }else{
+      errEl.hidden=true;
+      errEl.textContent='';
+    }
+  }
+  const cancel=$('cancelLoad');
+  if(cancel) cancel.disabled=!state.active;
+  const box=$('lifecycleBox');
+  if(box) box.dataset.stage=state.stage;
+}
+function benchmarkIsRunning(st){
+  if(!st||st.unsupported) return false;
+  if(st.running===true) return true;
+  if(st.running===false) return false;
+  const state=String(st.status||st.state||'').trim().toLowerCase();
+  return !!state&&!['completed','complete','succeeded','success','failed','error','cancelled','canceled','idle','stopped'].includes(state);
+}
+function renderBenchmarkRun(){
+  const box=$('benchRunStatus');
+  const cancel=$('cancelBenchmark');
+  const start=$('btnBenchmark');
+  const st=benchmarkStatus;
+  if(box){
+    if(!st){
+      box.className='notice bench-run';
+      box.textContent='No benchmark run started in this session. Use Benchmark to start one.';
+    }else if(st.unsupported){
+      box.className='notice bench-run warn';
+      box.textContent=st.message||`Benchmark API unavailable (HTTP ${st.http_status||'unknown'}).`;
+    }else{
+      const state=String(st.status||st.state||(st.running===true?'running':st.running===false?'idle':'unknown')).toUpperCase();
+      const error=st.error||(st.ok===false?(st.message||'Benchmark failed.'):'');
+      const parts=[`STATUS · ${state}`];
+      if(st.message) parts.push(String(st.message));
+      if(st.progress!=null&&st.progress!==''&&Number.isFinite(Number(st.progress))) parts.push(`progress ${Number(st.progress).toFixed(0)}%`);
+      if(st.model) parts.push(`model ${st.model}`);
+      if(error) parts.push(`error: ${error}`);
+      const failed=!!error||['FAILED','ERROR'].includes(state);
+      const done=['COMPLETED','COMPLETE','SUCCEEDED','SUCCESS'].includes(state);
+      box.className='notice bench-run'+(failed?' warn':done?' good':'');
+      box.textContent=parts.join(' · ');
+    }
+  }
+  const running=benchmarkIsRunning(st);
+  if(cancel) cancel.disabled=!running;
+  if(start) start.disabled=running;
+}
+function stopBenchmarkPoll(){
+  if(benchmarkTimer){clearTimeout(benchmarkTimer);benchmarkTimer=null;}
+}
+function scheduleBenchmarkPoll(delay){
+  stopBenchmarkPoll();
+  benchmarkTimer=setTimeout(()=>{benchmarkTimer=null;pollBenchmarkStatus();},delay==null?2000:delay);
+}
+async function pollBenchmarkStatus(){
+  if(benchmarkPolling) return;
+  benchmarkPolling=true;
+  try{
+    const res=await fetch('/api/benchmark/status');
+    const data=await res.json().catch(()=>({}));
+    if(res.status===404||res.status===405||res.status===501){
+      benchmarkStatus={unsupported:true,http_status:res.status,message:`Benchmark status unavailable (HTTP ${res.status}).`};
+      renderBenchmarkRun();
+      log('BENCHMARK STATUS — unsupported (HTTP '+res.status+')','warn');
+      stopBenchmarkPoll();
+      return;
+    }
+    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
+    benchmarkStatus=data&&typeof data==='object'?data:{};
+    renderBenchmarkRun();
+    if(benchmarkIsRunning(benchmarkStatus)){
+      scheduleBenchmarkPoll(2000);
+      return;
+    }
+    const state=String(benchmarkStatus.status||benchmarkStatus.state||'').toLowerCase();
+    const failed=benchmarkStatus.ok===false||benchmarkStatus.error||state==='failed'||state==='error';
+    stopBenchmarkPoll();
+    if(failed) log('BENCHMARK FAILED — '+(benchmarkStatus.error||benchmarkStatus.message||state||'error'),'warn');
+    else log('BENCHMARK — '+(benchmarkStatus.message||state||'finished'),'ok');
+    await refresh();
+  }catch(err){
+    benchmarkStatus={running:false,status:'error',error:String(err.message||err)};
+    renderBenchmarkRun();
+    stopBenchmarkPoll();
+    log('BENCHMARK STATUS FAIL — '+err.message,'warn');
+  }finally{
+    benchmarkPolling=false;
+  }
+}
 
 function renderMetrics(data){
   const online=data.online||0;
@@ -405,16 +788,26 @@ function renderMachines(data){
   const up=machines.filter(m=>m.worker==='up').length;
   $('machineRows').innerHTML=machines.map(m=>{
     const free=m.ram_free||0, total=m.ram_total||0;
+    const freeKnown=Number.isFinite(Number(m.ram_free))&&Number(m.ram_free)>0;
+    const memorySource=m.ram_free_source||m.memory_source||'';
+    const memoryTitle=memorySource?`Memory telemetry: ${memorySource}${total?'':' · total RAM not reported'}`:'Memory telemetry unavailable';
     const gpu=gpuLabel(m);
     const role=roleForMachine(m,data);
     const ready=m.worker==='up';
+    const offline=machineIsOffline(m);
+    const watch=findWatch(data,m)||{};
+    const watchState=String(watch.state||'').toUpperCase();
+    const rpcReady=ready&&watchState!=='HANDSHAKE_FAILED'&&watchState!=='FAILED'&&watchState!=='DEGRADED';
+    const workerLabel=m.mobile
+      ? (offline?'PRIVATELM: OFFLINE':'PRIVATELM: ONLINE · NOT RPC')
+      : (rpcReady?'RPC WORKER: READY':'RPC WORKER: UNAVAILABLE');
     const lc=layerCount(m,layers);
     const title=m.unit_title||(m.mobile?'Mobile Unit':'Unit');
     const detail=[m.os,m.role].filter(Boolean).join(' · ')||'tailnet';
     const lanOnline=Boolean(m.lan_online);
     const tailscaleOnline=Boolean(m.tailscale_online);
     const routeOnline=Boolean(m.online);
-    return `<tr class="${routeOnline?'':'offline'}"><td><div class="unit"><img class="avatar" src="${AVATAR}" alt=""><div><span class="unitname">${esc(m.name)}</span><span class="role">${esc(title)}</span><span class="detail">${esc(detail)}</span></div></div></td><td><div class="memory">${total?gb(free).replace(' GB',''):'—'} <span>/ ${total?gb(total):'—'}</span></div>${total?bars(free/total,true):''}</td><td><div class="gpu">${esc(gpu.name)}</div><span class="detail">${esc(gpu.note)}</span></td><td><div class="machine-health"><span class="${lanOnline?'peer-online':'peer-offline'}">LAN: ${lanOnline?'ONLINE':'OFFLINE'}</span><span class="${tailscaleOnline?'peer-online':'peer-offline'}">TAILSCALE: ${tailscaleOnline?'ONLINE':'OFFLINE'}</span><span class="${ready?'worker-ready':'worker-down'}">RPC WORKER: ${ready?'READY':'UNAVAILABLE'}</span></div><div class="layers">${esc(role.label)}${lc!=null?' · '+lc+' L':''}</div></td></tr>`;
+    return `<tr class="${routeOnline?'':'offline'}"><td><div class="unit"><img class="avatar" src="${AVATAR}" alt=""><div><span class="unitname">${esc(m.name)}</span><span class="role">${esc(title)}</span><span class="detail">${esc(detail)}</span></div></div></td><td><div class="memory" title="${esc(memoryTitle)}">${freeKnown?gb(free).replace(' GB',''):'—'} <span>/ ${total?gb(total):'—'}</span></div>${total?bars(free/total,true):''}</td><td><div class="gpu">${esc(gpu.name)}</div><span class="detail">${esc(gpu.note)}</span></td><td><div class="machine-health"><span class="${lanOnline?'peer-online':'peer-offline'}">LAN: ${lanOnline?'ONLINE':'OFFLINE'}</span><span class="${tailscaleOnline?'peer-online':'peer-offline'}">TAILSCALE: ${tailscaleOnline?'ONLINE':'OFFLINE'}</span><span class="${rpcReady?'worker-ready':'worker-down'}" title="${esc(String(watch.detail||''))}">${esc(workerLabel)}</span></div><div class="layers">${esc(role.label)}${lc!=null?' · '+lc+' L':''}</div></td></tr>`;
   }).join('')||'<tr><td colspan="4"><span class="detail">No machines reported.</span></td></tr>';
   $('workerCount').textContent=`${up} / ${machines.length} READY`;
   $('chips').innerHTML=machines.map(m=>{
@@ -549,11 +942,12 @@ function renderWatchdog(data){
     ? rows.map(w=>{
         const st=String(w.state||'?').toUpperCase();
         let cls='discovered';
+        let label=st;
         if(st==='READY'||st==='RECOVERING') cls='standby';
-        if(st==='COMPUTING'||st==='LOADING') cls='serving';
-        if(st==='HANDSHAKE_FAILED'||st==='FAILED'||st==='DEGRADED') cls='unverified';
+        if(st==='COMPUTING'||st==='LOADING'){cls='serving'; label=st==='COMPUTING'?'SERVING':st;}
+        if(st==='HANDSHAKE_FAILED'||st==='FAILED'||st==='DEGRADED'){cls='unverified'; label=st==='HANDSHAKE_FAILED'?'RPC UNVERIFIED':st;}
         if(st==='OFFLINE') cls='offline';
-        return `<span class="role-chip ${cls}" title="${esc(w.detail||'')}">${esc(shortName(w.name||w.endpoint))} ${esc(st)}</span>`;
+        return `<span class="role-chip ${cls}" title="${esc(w.detail||'')}">${esc(shortName(w.name||w.endpoint))} ${esc(label)}</span>`;
       }).join('')
     : '<span class="detail">No workers_status rows.</span>';
   const ages=rows.map(w=>{
@@ -645,6 +1039,12 @@ function renderAllocationCompare(data){
     : '<div class="history-empty">Actual and predicted allocation are unmeasured.</div>';
 }
 
+function measuredMetric(value){
+  return value!=null&&value!==''&&Number.isFinite(Number(value));
+}
+function benchmarkMetricCell(value){
+  return measuredMetric(value)?esc(displayNumber(value)):'<span class="pending">—</span>';
+}
 function renderBenchmarkHistory(data){
   const history=Array.isArray(data.benchmark_history)?data.benchmark_history:null;
   if(history==null){
@@ -652,13 +1052,26 @@ function renderBenchmarkHistory(data){
     $('benchmarkHistory').innerHTML='<tr><td colspan="6" class="history-empty">Benchmark history is not reported.</td></tr>';
     return;
   }
-  $('benchmarkHistoryCount').textContent=`${history.length} reported ${history.length===1?'run':'runs'}`;
-  $('benchmarkHistory').innerHTML=history.length
-    ? history.map(item=>{
-        const run=item&&typeof item==='object'?item:{};
-        return `<tr><td>${esc(run.created_at==null?'Unknown':String(run.created_at))}</td><td>${esc(run.config_id==null?'Unknown':String(run.config_id))}</td><td>${esc(displayNumber(run.ttft_ms))}</td><td>${esc(displayNumber(run.prefill_tok_s))}</td><td>${esc(displayNumber(run.decode_tok_s))}</td><td>${esc(displayNumber(run.e2e_s))}</td></tr>`;
-      }).join('')
-    : '<tr><td colspan="6" class="history-empty">No benchmark runs reported.</td></tr>';
+  const measured=history.filter(item=>{
+    const run=item&&typeof item==='object'?item:{};
+    return measuredMetric(run.ttft_ms)||measuredMetric(run.prefill_tok_s)||measuredMetric(run.decode_tok_s)||measuredMetric(run.e2e_s);
+  });
+  const unmeasured=history.length-measured.length;
+  if(!history.length){
+    $('benchmarkHistoryCount').textContent='0 reported runs';
+    $('benchmarkHistory').innerHTML='<tr><td colspan="6" class="history-empty">No benchmark runs reported.</td></tr>';
+    return;
+  }
+  if(!measured.length){
+    $('benchmarkHistoryCount').textContent=`0 measured · ${unmeasured} load-only`;
+    $('benchmarkHistory').innerHTML=`<tr><td colspan="6" class="history-empty">${unmeasured} recorded model ${unmeasured===1?'load has':'loads have'} no performance measurements yet. Measured TTFT, prefill, decode, and E2E runs will appear here once a benchmark reports them.</td></tr>`;
+    return;
+  }
+  $('benchmarkHistoryCount').textContent=`${measured.length} measured${unmeasured?` · ${unmeasured} load-only`:''}`;
+  $('benchmarkHistory').innerHTML=measured.map(item=>{
+    const run=item&&typeof item==='object'?item:{};
+    return `<tr><td>${esc(run.created_at==null?'—':String(run.created_at))}</td><td>${esc(run.config_id==null?'—':String(run.config_id))}</td><td>${benchmarkMetricCell(run.ttft_ms)}</td><td>${benchmarkMetricCell(run.prefill_tok_s)}</td><td>${benchmarkMetricCell(run.decode_tok_s)}</td><td>${benchmarkMetricCell(run.e2e_s)}</td></tr>`;
+  }).join('');
 }
 
 function renderScheduleProfiles(data){
@@ -784,14 +1197,16 @@ function renderChat(){
     return `<div class="bubble ${msg.role==='user'?'user':'assistant'}">${esc(body)}${meta}</div>`;
   }).join('')||'<div class="detail">Silence on the airwaves…</div>';
   box.scrollTop=box.scrollHeight;
-  $('chatWith').textContent=loadedName?`Channel open · ${loadedName}`:'Load a model in Model Factory, then transmit.';
+  $('chatWith').textContent=loadedName?`Channel open · ${loadedName}`:'Channel open · type a message now; load a model in Model Factory to transmit.';
   const st=$('chatStatus');
   if(st){
     st.textContent=chatBusy?'TX':(loadedName?'READY':'STANDBY');
     st.className='status'+(loadedName&&!chatBusy?'':' wait');
   }
-  $('chatSend').disabled=!loadedName||chatBusy;
-  $('chatInput').disabled=!loadedName||chatBusy;
+  // Typing is always available while idle. Sending still requires a loaded
+  // model; the submit handler explains that instead of locking the field.
+  $('chatSend').disabled=chatBusy;
+  $('chatInput').disabled=chatBusy;
 }
 
 function renderTelemetry(data){
@@ -833,6 +1248,8 @@ async function refresh(){
     renderMetrics(data);
     renderMachines(data);
     renderDeploy(data);
+    renderLifecycle(data);
+    renderBenchmarkRun();
     renderLive(data);
     renderBench(data);
     renderWatchdog(data);
@@ -854,6 +1271,8 @@ async function refresh(){
     renderScheduleProfiles({});
     renderRecoveryStatus({});
     renderTelemetry({});
+    renderLifecycle({});
+    renderBenchmarkRun();
     notice(String(err.message||err),'warn');
   }
 }
@@ -922,10 +1341,78 @@ $('model').onchange=()=>{notice('Model selected. Optimize distribution.');if(las
 $('strategy').onchange=()=>{notice('Scheduler policy changed. Optimize again.');};
 $('pixelToggle').onclick=()=>{const off=document.body.classList.toggle('crisp');$('pixelToggle').textContent='PIXEL: '+(off?'SOFT':'ON');$('pixelToggle').setAttribute('aria-pressed',String(!off));};
 
-$('btnBenchmark').onclick=()=>{
+$('cancelLoad').onclick=async()=>{
+  log('CANCEL LOAD — POST /api/llama/cancel');
+  try{
+    const res=await fetch('/api/llama/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const data=await res.json().catch(()=>({}));
+    if(res.status===404||res.status===405||res.status===501){
+      const msg=`Cancel is not supported by this backend (HTTP ${res.status}).`;
+      log('CANCEL LOAD — '+msg,'warn');
+      notice(msg+' Stop the coordinator load on the host if needed.','warn');
+      return;
+    }
+    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
+    log('CANCEL '+(data.cancelled===false?'NOT APPLIED':'REQUESTED')+' — '+(data.message||'ok'),'ok');
+    notice(data.message||'Load cancellation requested.','good');
+  }catch(err){
+    log('CANCEL LOAD FAIL — '+err.message,'warn');
+    notice('Cancel request failed: '+err.message,'warn');
+  }finally{
+    await refresh();
+  }
+};
+$('btnBenchmark').onclick=async()=>{
   setView('bench');
-  log('BENCHMARK — pending API (no /api/benchmark yet)','warn');
-  notice('Benchmark button: pending API. Laboratory shows light vs sustained placeholders.','warn');
+  if(benchmarkIsRunning(benchmarkStatus)){log('BENCHMARK — already running');return;}
+  const body={model:$('model').value||''};
+  log('BENCHMARK — POST /api/benchmark/start'+(body.model?' · '+body.model:''));
+  try{
+    const res=await fetch('/api/benchmark/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const data=await res.json().catch(()=>({}));
+    if(res.status===404||res.status===405||res.status===501){
+      const msg=`Benchmark API unavailable on this backend (HTTP ${res.status}).`;
+      benchmarkStatus={unsupported:true,http_status:res.status,message:msg};
+      renderBenchmarkRun();
+      log('BENCHMARK — '+msg,'warn');
+      notice(msg,'warn');
+      return;
+    }
+    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
+    benchmarkStatus={running:true,status:'queued',message:data.message||data.status||'Benchmark requested.',model:data.model||body.model,ok:data.ok};
+    renderBenchmarkRun();
+    log('BENCHMARK STARTED — '+(benchmarkStatus.message||'requested'),'ok');
+    notice('Benchmark started. Status is polled from /api/benchmark/status.','good');
+    scheduleBenchmarkPoll(0);
+  }catch(err){
+    benchmarkStatus={running:false,status:'error',error:String(err.message||err)};
+    renderBenchmarkRun();
+    log('BENCHMARK START FAIL — '+err.message,'warn');
+    notice('Benchmark start failed: '+err.message,'warn');
+  }
+};
+$('cancelBenchmark').onclick=async()=>{
+  log('BENCHMARK CANCEL — POST /api/benchmark/cancel');
+  try{
+    const res=await fetch('/api/benchmark/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const data=await res.json().catch(()=>({}));
+    if(res.status===404||res.status===405||res.status===501){
+      const msg=`Benchmark cancel unavailable on this backend (HTTP ${res.status}).`;
+      benchmarkStatus={unsupported:true,http_status:res.status,message:msg};
+      renderBenchmarkRun();
+      log('BENCHMARK CANCEL — '+msg,'warn');
+      return;
+    }
+    if(!res.ok) throw new Error(data.error||('HTTP '+res.status));
+    benchmarkStatus={running:true,status:'cancelling',message:data.message||'Cancellation requested.'};
+    renderBenchmarkRun();
+    log('BENCHMARK CANCEL REQUESTED','ok');
+    notice(data.message||'Benchmark cancellation requested.','good');
+    scheduleBenchmarkPoll(500);
+  }catch(err){
+    log('BENCHMARK CANCEL FAIL — '+err.message,'warn');
+    notice('Benchmark cancel failed: '+err.message,'warn');
+  }
 };
 $('btnRebalance').onclick=async()=>{
   log('REBALANCE — POST /api/layers/rebalance');
@@ -954,7 +1441,12 @@ $('btnLogs').onclick=()=>{
 $('chatForm').onsubmit=async(ev)=>{
   ev.preventDefault();
   const typed=$('chatInput').value.trim();
-  if(!typed||!loadedName||chatBusy) return;
+  if(!typed||chatBusy) return;
+  if(!loadedName){
+    notice('Load a model in Model Factory before transmitting.','warn');
+    renderChat();
+    return;
+  }
   $('chatInput').value='';
   chat.push({role:'user',content:typed});
   const reply={role:'assistant',content:''};
@@ -1125,6 +1617,8 @@ log('Binding live RPC telemetry from /api/state.');
 $('heroStatus').textContent='Tailnet status pending';
 $('workerCount').textContent='Worker counts pending';
 $('allocated').textContent='—';
+renderBenchmarkRun();
+renderLifecycle({});
 refresh();
 setInterval(refresh,5000);
 
