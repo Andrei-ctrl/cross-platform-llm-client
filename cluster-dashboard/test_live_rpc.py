@@ -22,9 +22,17 @@ class LiveRpcPipelineTests(unittest.TestCase):
 
     def test_rpc_targets_prefer_live_cache(self):
         with _lock:
-            _cache["live"] = [{"endpoint": "100.87.95.74:50052", "name": "galaxy-s23"}]
+            _cache["live"] = [{"endpoint": "100.87.95.74:50052", "name": "desktop", "mobile": False}]
             _cache["endpoints"] = "100.87.95.74:50052"
         self.assertEqual(rpc_targets(), "100.87.95.74:50052")
+
+    def test_rpc_targets_excludes_mobile_discovery_ports(self):
+        with _lock:
+            _cache["live"] = [
+                {"endpoint": "192.168.1.3:50052", "name": "desktop", "mobile": False},
+                {"endpoint": "192.168.1.17:50052", "name": "galaxy-s10", "mobile": True},
+            ]
+        self.assertEqual(rpc_targets(), "192.168.1.3:50052")
 
 if __name__ == "__main__":
     unittest.main()

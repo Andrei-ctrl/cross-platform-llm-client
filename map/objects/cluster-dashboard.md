@@ -3,7 +3,7 @@ type: object
 cluster: cluster
 universe: live
 status: verified
-verified_at: fe3d65f
+verified_at: 5f49cb5
 entity: ../../cluster-dashboard/server.py
 ---
 
@@ -61,6 +61,9 @@ The dashboard is the coordination boundary: it turns worker observations into sa
   reporting failure.
 - Linux selects native llama.cpp paths and LAN core endpoints by platform
   default. Windows keeps its local CUDA paths and can select LAN explicitly.
+- The current validated native runtime is llama.cpp b13501 (commit
+  `76559a2ae`); the RPC wrapper prefers its versioned binary and keeps an
+  older unversioned binary only as a fallback.
 - Runtime placement evidence combines the live coordinator command with model
   buffer observations from verbose llama.cpp logs. Command arguments alone are
   classified as launch evidence.

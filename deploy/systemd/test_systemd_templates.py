@@ -53,6 +53,13 @@ class SystemdTemplateTests(unittest.TestCase):
         self.assertIn('if [ ! -x "$rpc_binary" ]; then', text)
         self.assertIn('exec "$rpc_binary"', text)
 
+    def test_rpc_service_has_gpu_device_access_and_versioned_fallback(self):
+        unit = self.read("compute-kombinat-rpc.service")
+        wrapper = (ROOT.parent.parent / "cluster-dashboard" / "rpc-start.sh").read_text(encoding="utf-8")
+        self.assertIn("SupplementaryGroups=video render", unit)
+        self.assertIn("ggml-rpc-server-b13501", unit)
+        self.assertIn("ggml-rpc-server-b13501", wrapper)
+
 
 if __name__ == "__main__":
     unittest.main()

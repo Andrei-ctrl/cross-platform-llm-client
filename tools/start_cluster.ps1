@@ -107,7 +107,7 @@ if ((Test-Port '127.0.0.1' $RpcPort) -and (Test-LocalRpcUsesCache) -and (Test-Lo
 }
 
 # andruserver RPC — prefer Vulkan build so GTX 960M + host RAM are both usable
-$ServerVulkanRpc = '/home/cursor/src/llama-b11200-vulkan/llama-b11200/ggml-rpc-server'
+$ServerVulkanRpc = '/home/cursor/src/llama-b11200-vulkan/llama-b11200/ggml-rpc-server-b13501'
 $ServerCpuRpc = '/home/cursor/llama.cpp/build/bin/ggml-rpc-server'
 $needRemote = $true
 if (Test-Port '100.119.147.60' 50053) {
@@ -115,7 +115,7 @@ if (Test-Port '100.119.147.60' 50053) {
   $hasCache = $remoteLine -match '(^|\s)-c(\s|$)'
   $hasVulkanDev = $remoteLine -match 'Vulkan0'
   $hasCpuDev = $remoteLine -match 'Vulkan0,CPU|CUDA0,CPU|,\s*CPU'
-  $isVulkanBin = $remoteLine -match 'llama-b11200-vulkan'
+$isVulkanBin = $remoteLine -match 'ggml-rpc-server-b13501'
   if ($hasCache -and $hasVulkanDev -and $hasCpuDev -and $isVulkanBin) {
     Write-Host '  andruserver RPC :50053 already up (-c -d Vulkan0,CPU) [vulkan]'
     $needRemote = $false
@@ -136,7 +136,7 @@ case "`$RPC_BIN" in
   *) DEV='CPU' ;;
 esac
 cd "`$(dirname "`$RPC_BIN")"
-nohup ./ggml-rpc-server -H 0.0.0.0 -p 50053 -t 4 -c -d "`$DEV" >/tmp/rpc-server.log 2>&1 &
+nohup ./ggml-rpc-server-b13501 -H 0.0.0.0 -p 50053 -t 4 -c -d "`$DEV" >/tmp/rpc-server.log 2>&1 &
 "@
   $tmp = Join-Path $env:TEMP 'kombinat_start_rpc.sh'
   [IO.File]::WriteAllText($tmp, ($remote -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))

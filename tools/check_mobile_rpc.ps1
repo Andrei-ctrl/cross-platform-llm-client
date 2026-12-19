@@ -11,7 +11,7 @@
   .\tools\check_mobile_rpc.ps1 -Rounds 5 -AdbSerial RF8M64FQX9T
 #>
 param(
-    [string] $LlamaCli = "C:\Users\andru\llama-b11200-win\llama-cli.exe",
+    [string] $LlamaCli = "C:\Users\andru\llama-b13501-win-cuda\llama-cli.exe",
     [string] $Adb = "",
     [string] $AdbSerial = "",
     [int] $Rounds = 3,

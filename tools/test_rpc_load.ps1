@@ -10,8 +10,8 @@ param(
     [string] $ModelPath,
 
     [string] $Rpc = "127.0.0.1:50052,100.119.147.60:50053,100.87.95.74:50052,100.94.144.119:50052",
-    [string] $LlamaCli = "C:\Users\andru\llama-b11200-win\llama-cli.exe",
-    [string] $LlamaServer = "C:\Users\andru\llama-b11200-win\llama-server.exe",
+    [string] $LlamaCli = "C:\Users\andru\llama-b13501-win-cuda\llama-cli.exe",
+    [string] $LlamaServer = "C:\Users\andru\llama-b13501-win-cuda\llama-server.exe",
     [string] $HostListen = "127.0.0.1",
     [int] $Port = 8080,
     [int] $Context = 2048,

@@ -27,7 +27,7 @@ DEFAULT_PHONE_HOST = "100.87.95.74"
 DEFAULT_PHONE_PORT = 50052
 DEFAULT_CORE_RPC = "127.0.0.1:50052,100.119.147.60:50053"
 DEFAULT_LLAMA_CLI = (
-    r"C:\Users\andru\llama-b11200-win\llama-cli.exe"
+    r"C:\Users\andru\llama-b13501-win-cuda\llama-cli.exe"
     if os.name == "nt"
     else "/opt/compute-kombinat/bin/llama-cli"
 )
